@@ -15,7 +15,7 @@ Clientes ficam à esquerda, agrupados por tipo. Ao selecionar, aparecem categori
 
 O lápis abre um rascunho de edição. Dá para ter vários logins e campos extras por equipamento, escolher cor de paleta ou HEX, desfazer/refazer, cancelar, remover com confirmação e salvar. IP, URLs e usuários podem ser copiados. Senhas ficam ocultas, podem ser copiadas e o app tenta limpá-las após 30 segundos sem apagar conteúdo copiado depois; gerenciadores de histórico e o SO podem reter cópias. Para não criar comunicação externa neste MVP, o app copia os endereços, mas não abre automaticamente um navegador.
 
-A engrenagem abre uma **tela dedicada**. Cadastro de clientes e de tipos já pode ser criado e editado. O nome do perfil local é para autoria e ordem personalizada: **não é autenticação**. Grupos e permissões ainda não aplicam controle de segurança.
+A engrenagem abre uma **tela dedicada**. Cadastro de clientes e de tipos já pode ser criado e editado. O cofre é pessoal e não tem usuários nem grupos de acesso. Os logins nas fichas são dados guardados, não contas do aplicativo.
 
 ## Arquivos, cópias e sincronização
 
@@ -46,3 +46,7 @@ Os arquivos do código estão visíveis para consulta. O projeto ainda não decl
 - **Lembrar senha neste PC** é opcional e vem desmarcado. No Linux, usa `secret-tool` e o chaveiro Secret Service da sessão. Sem chaveiro disponível, informe a senha mestra normalmente. Para remover a senha salva use **Arquivo → Esquecer senha neste PC**. Quem controla a sessão desbloqueada pode abrir o cofre se a senha estiver lembrada.
 - O **código de recuperação** é aleatório, mostrado uma vez e permite recuperar acesso ao cofre local. Guarde-o fora do computador e nunca o publique. Use **Esqueci a senha** na tela inicial. Em cofres criados anteriormente, gere o código no menu **Arquivo**, digitando a senha mestra.
 - O código abre um registro de recuperação local criptografado, associado ao cofre. Não abre backups exportados, que usam a senha escolhida na exportação. Sem a senha e sem um código de recuperação funcional, não existe desbloqueio de emergência.
+
+Senhas novas aceitam a partir de quatro caracteres, inclusive PIN numérico, mas rejeitam sequências de quatro letras ou dígitos. Use uma senha mestra longa para dados reais: o limite mínimo não protege um PIN curto contra tentativas em uma cópia do cofre.
+
+Em **Administração → Segurança**, troque a senha mestra informando a atual. Guarde o novo código de recuperação; o anterior para de funcionar. Os backups já exportados continuam com a senha usada na exportação.

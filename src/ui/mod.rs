@@ -29,6 +29,7 @@ enum Mode {
     Import,
     Recover,
     RecoverySetup,
+    ChangePassword,
     Export,
     Merge,
 }
@@ -37,6 +38,7 @@ struct FileAction {
     path: PathBuf,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    new_password: Zeroizing<String>,
     remember: bool,
     recovery_opt_in: bool,
 }
@@ -87,9 +89,8 @@ struct Review {
 enum Admin {
     Clients,
     Types,
-    Users,
-    Groups,
     Integration,
+    Security,
 }
 pub struct Cofre {
     vault: Option<Vault>,
@@ -165,6 +166,7 @@ impl Cofre {
                 path,
                 password: Default::default(),
                 confirm: Default::default(),
+                new_password: Default::default(),
                 remember: false,
                 recovery_opt_in: true,
             });
@@ -245,6 +247,7 @@ impl Cofre {
             path,
             password: Default::default(),
             confirm: Default::default(),
+            new_password: Default::default(),
             remember: false,
             recovery_opt_in: true,
         });

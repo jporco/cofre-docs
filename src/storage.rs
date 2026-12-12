@@ -116,10 +116,6 @@ fn recovery_path(path: &Path) -> PathBuf {
 
 pub fn enable_recovery(path: &Path, master: &str) -> Result<Zeroizing<String>> {
     let target = recovery_path(path);
-    ensure!(
-        !local_exists(&target)?,
-        "Já existe um código de recuperação neste cofre."
-    );
     let (vault, _) = read(&keyed(path, master, true)?)?;
     let code = Zeroizing::new(format!(
         "{}-{}",
@@ -136,7 +132,7 @@ pub fn enable_recovery(path: &Path, master: &str) -> Result<Zeroizing<String>> {
     )?;
     conn.close().map_err(|(_, e)| e)?;
     fs::File::open(&tmp)?.sync_all()?;
-    tmp.persist_noclobber(&target)?;
+    tmp.persist(&target)?;
     #[cfg(unix)]
     let _ = fs::File::open(dir).and_then(|f| f.sync_all());
     Ok(code)
@@ -162,12 +158,44 @@ pub fn recover(path: &Path, code: &str) -> Result<Zeroizing<String>> {
     Ok(master)
 }
 
+pub fn validate_new_password(password: &str) -> Result<()> {
+    ensure!(
+        password.chars().count() >= 4,
+        "Use pelo menos 4 caracteres."
+    );
+    let digit_walk = |run: &[u8], step: u8| {
+        run.windows(2)
+            .all(|pair| (pair[1] + 10 - pair[0]) % 10 == step)
+    };
+    for run in password.as_bytes().windows(4) {
+        if let [a, b, c, d] = *run
+            && run.iter().all(u8::is_ascii_digit)
+        {
+            let digits = [a - b'0', b - b'0', c - b'0', d - b'0'];
+            ensure!(
+                !digit_walk(&digits, 1) && !digit_walk(&digits, 9),
+                "Não use uma sequência de 4 dígitos, como 1234 ou 4321."
+            );
+        }
+        let lower = run.to_ascii_lowercase();
+        if lower.iter().all(u8::is_ascii_lowercase) {
+            ensure!(
+                !lower.windows(2).all(|p| p[0] + 1 == p[1])
+                    && !lower.windows(2).all(|p| p[1] + 1 == p[0]),
+                "Não use uma sequência de 4 letras, como abcd ou dcba."
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn create(path: &Path, password: &str, data: &Vault) -> Result<Self> {
-        ensure!(
-            password.chars().count() >= 12,
-            "Use uma senha mestra de pelo menos 12 caracteres."
-        );
+        validate_new_password(password)?;
+        Self::write_new(path, password, data)
+    }
+    // Preserve existing imported passwords even if they predate the creation rules.
+    fn write_new(path: &Path, password: &str, data: &Vault) -> Result<Self> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -203,6 +231,21 @@ impl Store {
     pub fn preview(path: &Path, password: &str) -> Result<Vault> {
         Ok(read(&keyed(path, password, true)?)?.0)
     }
+    pub fn change_password(&mut self, current: &str, new: &str) -> Result<()> {
+        validate_new_password(new)?;
+        ensure!(new != current, "Escolha uma senha diferente da atual.");
+        ensure!(new.len() <= 4096, "Senha muito longa.");
+        read(&keyed(&self.path, current, true)?)?;
+        // The handle is exclusively accessed here; SQLCipher rekeys transactionally.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_rekey(self.conn.handle(), new.as_ptr().cast(), new.len() as i32)
+        };
+        ensure!(
+            rc == rusqlite::ffi::SQLITE_OK,
+            "Não foi possível trocar a senha do cofre."
+        );
+        Ok(())
+    }
     pub fn import_local(
         source: &Path,
         destination: &Path,
@@ -214,7 +257,7 @@ impl Store {
         );
         let vault = Self::preview(source, password)?;
         prepare_local(destination)?;
-        let store = Self::create(destination, password, &vault)?;
+        let store = Self::write_new(destination, password, &vault)?;
         Ok((store, vault))
     }
     pub fn rollback_copy(&mut self, expected: uuid::Uuid) -> Result<PathBuf> {
@@ -295,6 +338,35 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn rekey_keeps_data_and_retires_previous_password() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("vault.cofre");
+        let old = "uma senha velha de teste";
+        let new = "5927";
+        let mut s = Store::create(&p, old, &Vault::sample())?;
+        let code = enable_recovery(&p, old)?;
+        let data = Store::preview(&p, old)?;
+        assert!(s.change_password("senha errada", new).is_err());
+        assert!(s.change_password(old, "1234").is_err());
+        s.change_password(old, new)?;
+        assert!(Store::preview(&p, old).is_err());
+        assert!(recover(&p, &code).is_err());
+        assert_eq!(Store::preview(&p, new)?.id, data.id);
+        let code = enable_recovery(&p, new)?;
+        assert_eq!(recover(&p, &code)?.as_str(), new);
+        Ok(())
+    }
+    #[test]
+    fn minimum_and_non_sequential_passwords() {
+        for good in ["5927", "9073", "1aB8", "palavra mais longa"] {
+            assert!(validate_new_password(good).is_ok());
+        }
+        for bad in ["927", "1234", "4321", "p6789!", "0987", "xAbCdz", "DCBA"] {
+            assert!(validate_new_password(bad).is_err());
+        }
+    }
+
+    #[test]
     fn recovery_is_encrypted_and_verifies_code() -> Result<()> {
         let d = tempfile::tempdir()?;
         let p = d.path().join("vault.cofre");
@@ -307,7 +379,9 @@ mod tests {
         }
         assert!(recover(&p, "código inválido").is_err());
         assert_eq!(recover(&p, &code)?.as_str(), pass);
-        assert!(enable_recovery(&p, pass).is_err());
+        let new_code = enable_recovery(&p, pass)?;
+        assert!(recover(&p, &code).is_err());
+        assert_eq!(recover(&p, &new_code)?.as_str(), pass);
         Ok(())
     }
     #[test]

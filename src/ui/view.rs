@@ -734,9 +734,8 @@ impl Cofre {
             for (tab, label) in [
                 (Admin::Clients, "Clientes"),
                 (Admin::Types, "Tipos de cliente"),
-                (Admin::Users, "Usuários"),
-                (Admin::Groups, "Grupos e permissões"),
                 (Admin::Integration, "Integração"),
+                (Admin::Security, "Segurança"),
             ] {
                 if ui
                     .selectable_label(
@@ -752,40 +751,74 @@ impl Cofre {
             }
         });
         ui.separator();
-        ScrollArea::vertical().show(ui,|ui|match self.admin {
-            Some(Admin::Clients)|Some(Admin::Types)=>{
-                let kind=if matches!(self.admin,Some(Admin::Clients)){"client"}else{"type"};
-                if ui.button(if kind=="client"{"+ Cliente"}else{"+ Tipo"}).clicked(){
-                    self.new_item(kind,None);
+        ScrollArea::vertical().show(ui, |ui| match self.admin {
+            Some(Admin::Clients) | Some(Admin::Types) => {
+                let kind = if matches!(self.admin, Some(Admin::Clients)) {
+                    "client"
+                } else {
+                    "type"
+                };
+                if ui
+                    .button(if kind == "client" {
+                        "+ Cliente"
+                    } else {
+                        "+ Tipo"
+                    })
+                    .clicked()
+                {
+                    self.new_item(kind, None);
                 }
-                if kind=="client" && self.store.is_some() && crate::sgc::staging().is_some_and(|p|p.join("sgc-inventario.cms").is_file())
-                    && ui.button("Importar inventário do SGC").clicked(){
+                if kind == "client"
+                    && self.store.is_some()
+                    && crate::sgc::staging().is_some_and(|p| p.join("sgc-inventario.cms").is_file())
+                    && ui.button("Importar inventário do SGC").clicked()
+                {
                     let mut next = self.vault.as_ref().unwrap().clone();
                     match crate::sgc::load(&mut next) {
-                        Ok([0,0,0]) => self.notice = "Inventário já importado. Nenhuma ficha foi sobrescrita.".into(),
-                        Ok([c,f,s]) => match self.save_vault(next) {
-                            Ok(()) => self.notice = format!("Importados: {c} clientes, {f} firewalls e {s} servidores."),
+                        Ok([0, 0, 0]) => {
+                            self.notice =
+                                "Inventário já importado. Nenhuma ficha foi sobrescrita.".into()
+                        }
+                        Ok([c, f, s]) => match self.save_vault(next) {
+                            Ok(()) => {
+                                self.notice = format!(
+                                    "Importados: {c} clientes, {f} firewalls e {s} servidores."
+                                )
+                            }
                             Err(e) => self.error(e),
                         },
                         Err(e) => self.error(e),
                     }
                 }
-                for (id,n,c,_) in self.rows(kind,None){
-                    if ui.button(RichText::new(n).color(theme::color(&c,Color32::LIGHT_BLUE))).clicked(){self.create=self.vault.as_ref().and_then(|v|v.entries.get(&id)).cloned();}
+                for (id, n, c, _) in self.rows(kind, None) {
+                    if ui
+                        .button(RichText::new(n).color(theme::color(&c, Color32::LIGHT_BLUE)))
+                        .clicked()
+                    {
+                        self.create = self
+                            .vault
+                            .as_ref()
+                            .and_then(|v| v.entries.get(&id))
+                            .cloned();
+                    }
                 }
             }
-            Some(Admin::Integration)=>self.integration_ui(ui),
-            Some(Admin::Users)=>{
-                ui.strong("Perfil local");
-                ui.label("Nome usado nas edições e na ordem personalizada. Não é uma conta autenticada.");
-                ui.add(TextEdit::singleline(&mut self.author).desired_width(270.));
+            Some(Admin::Integration) => self.integration_ui(ui),
+            Some(Admin::Security) => {
+                ui.strong("Senha mestra");
+                ui.label(
+                    "Este é um cofre pessoal. Os logins das fichas não são contas do aplicativo.",
+                );
+                ui.label("As cópias exportadas continuam com a senha escolhida na exportação.");
+                if self.store.is_some() && ui.button("Trocar senha mestra…").clicked() {
+                    self.local_action(Mode::ChangePassword);
+                }
+                if self.store.is_some() && ui.button("Gerar novo código de recuperação…").clicked()
+                {
+                    self.local_action(Mode::RecoverySetup);
+                }
             }
-            Some(Admin::Groups)=>{
-                ui.strong("Planejado");
-                ui.label("Esta versão tem um único responsável pelo cofre. Não compartilhe o arquivo ou a senha mestra para tentar limitar o acesso aos clientes.");
-                ui.label("Grupos e permissões reais exigem chaves e controles separados e ainda não estão ativos.");
-            }
-            _=>{}
+            _ => {}
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -819,9 +852,11 @@ impl Cofre {
                 Mode::Import => "Importar cofre",
                 Mode::Recover => "Recuperar acesso",
                 Mode::RecoverySetup => "Gerar código de recuperação",
+                Mode::ChangePassword => "Trocar senha mestra",
                 Mode::Export => "Exportar cópia criptografada",
                 Mode::Merge => "Sincronizar com arquivo",
             })
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
@@ -829,7 +864,7 @@ impl Cofre {
                     Mode::New => {
                         ui.label("O cofre será guardado no espaço privado do aplicativo.");
                     }
-                    Mode::Open | Mode::Recover | Mode::RecoverySetup => {}
+                    Mode::Open | Mode::Recover | Mode::RecoverySetup | Mode::ChangePassword => {}
                     Mode::Import | Mode::Merge | Mode::Export => {
                         ui.label(f.path.file_name().unwrap_or_default().to_string_lossy());
                     }
@@ -837,11 +872,20 @@ impl Cofre {
                 ui.label(match f.mode {
                     Mode::New | Mode::Open | Mode::RecoverySetup => "Senha mestra",
                     Mode::Recover => "Código de recuperação",
+                    Mode::ChangePassword => "Senha atual",
                     _ => "Senha do arquivo",
                 });
                 secret_edit(ui, &mut f.password);
-                if matches!(f.mode, Mode::New | Mode::Export) {
-                    ui.label("Repita a senha (mínimo 12 caracteres)");
+                if f.mode == Mode::ChangePassword {
+                    ui.label("Nova senha mestra");
+                    secret_edit(ui, &mut f.new_password);
+                    ui.label("A troca invalida o código antigo. Guarde o novo código.");
+                }
+                if matches!(f.mode, Mode::New | Mode::Export | Mode::ChangePassword) {
+                    ui.label(
+                        "Mínimo de 4 caracteres, sem sequências. Prefira uma senha mais longa.",
+                    );
+                    ui.label("Repita a senha");
                     secret_edit(ui, &mut f.confirm);
                 }
                 if matches!(f.mode, Mode::New | Mode::Import) {
@@ -849,7 +893,7 @@ impl Cofre {
                 }
                 if matches!(
                     f.mode,
-                    Mode::Open | Mode::New | Mode::Import | Mode::Recover
+                    Mode::Open | Mode::New | Mode::Import | Mode::Recover | Mode::ChangePassword
                 ) {
                     ui.checkbox(&mut f.remember, "Lembrar senha neste PC");
                     if f.remember {
@@ -864,6 +908,7 @@ impl Cofre {
                             Mode::Import => "Importar cópia",
                             Mode::Recover => "Recuperar acesso",
                             Mode::RecoverySetup => "Gerar código",
+                            Mode::ChangePassword => "Trocar senha",
                             Mode::Export => "Exportar",
                             Mode::Merge => "Comparar cópias",
                         })
@@ -906,6 +951,33 @@ impl Cofre {
                             crate::storage::prepare_local(&f.path)?;
                             let (s, v) = Store::open(&f.path, &f.password)?;
                             self.set_vault(v, Some(s), false);
+                        }
+                        Mode::ChangePassword => {
+                            anyhow::ensure!(
+                                f.new_password.as_str() == f.confirm.as_str(),
+                                "As senhas não coincidem."
+                            );
+                            let store = self
+                                .store
+                                .as_mut()
+                                .ok_or_else(|| anyhow::anyhow!("Cofre bloqueado."))?;
+                            store.change_password(&f.password, &f.new_password)?;
+                            self.stop_integration();
+                            self.clear_clip();
+                            let keyring_ok = if f.remember {
+                                crate::keyring::save(&f.new_password).is_ok()
+                            } else {
+                                crate::keyring::lookup().is_none()
+                                    || crate::keyring::clear().is_ok()
+                            };
+                            self.notice = match crate::storage::enable_recovery(&f.path, &f.new_password) {
+                                Ok(code) => {
+                                    self.recovery_code = Some(code);
+                                    if keyring_ok {"Senha mestra trocada.".into()}
+                                    else {"Senha trocada, mas não consegui atualizar o chaveiro.".into()}
+                                }
+                                Err(_) => "Senha trocada. Não foi possível gerar o novo código; tente em Administração → Segurança.".into(),
+                            };
                         }
                         Mode::RecoverySetup => {
                             self.recovery_code =

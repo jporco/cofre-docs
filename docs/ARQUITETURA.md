@@ -24,6 +24,6 @@ Para grupo offline de verdade, definir ameaça e responsabilidade com o usuário
 ## Roteiro
 
 1. Validar a ergonomia com o usuário no Linux; aprimorar cards e atalhos, acessibilidade e edição contextual.
-2. Refinar perfis, grupos e permissões offline com política explícita. Criar testes de volume e ciclos de sincronização, testar relógios discrepantes, recuperação após interrupção e arquivos incompatíveis.
+2. Manter o cofre pessoal, sem contas ou grupos. Criar testes de volume e ciclos de sincronização, testar relógios discrepantes, recuperação após interrupção e arquivos incompatíveis.
 3. Se autorizado, desenvolver importador local com prévia e revisão para arquivo exportado do SGC ou TXT; sem conexão direta e sem alterar os originais.
 4. Só quando solicitado: Windows e APK Android, teste com o mesmo arquivo e compatibilidade de bibliotecas, UX móvel e tratamento de arquivos. Não gerados nesta etapa.
