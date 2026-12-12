@@ -40,7 +40,7 @@ pub fn color(raw: &str, fallback: Color32) -> Color32 {
 pub fn paint(ui: &mut Ui, text: &str, query: &str) {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
-        ui.label(text);
+        ui.add(egui::Label::new(text).wrap());
         return;
     }
     let mut folded = String::new();
@@ -61,7 +61,7 @@ pub fn paint(ui: &mut Ui, text: &str, query: &str) {
         }
     }
     if spans.is_empty() {
-        ui.label(RichText::new(text).weak());
+        ui.add(egui::Label::new(RichText::new(text).weak()).wrap());
         return;
     }
     let regular = TextFormat {
@@ -82,5 +82,5 @@ pub fn paint(ui: &mut Ui, text: &str, query: &str) {
         p = b;
     }
     job.append(&text[p..], 0., regular);
-    ui.label(job);
+    ui.add(egui::Label::new(job).wrap());
 }

@@ -361,6 +361,10 @@ impl Cofre {
                 egui::Sense::click(),
             );
             response.context_menu(|ui| {
+                if self.draft.is_none() && ui.button("Editar equipamento…").clicked() {
+                    ui.close();
+                    self.start_edit();
+                }
                 if ui.button("Adicionar login…").clicked() {
                     ui.close();
                     self.add_detail("login");
@@ -431,19 +435,24 @@ impl Cofre {
                         } else {
                             Color32::TRANSPARENT
                         };
+                        let room = (ui.clip_rect().right() - ui.cursor().left() - 5.)
+                            .min(width - 8.)
+                            .max(36.);
                         ui.add_sized(
-                            [width - 25., 24.],
-                            egui::Button::new(RichText::new(name).color(if selected {
+                            [room, 24.],
+                            egui::Button::new(RichText::new(&name).color(if selected {
                                 Color32::WHITE
                             } else {
                                 accent
                             }))
+                            .wrap()
                             .fill(fill)
                             .stroke(egui::Stroke::new(
                                 1.,
                                 accent.gamma_multiply(if selected { 0.55 } else { 0.0 }),
                             )),
                         )
+                        .on_hover_text(&name)
                     })
                     .inner;
                 let mut edit = r.double_clicked();
@@ -487,17 +496,83 @@ impl Cofre {
         }
         self.create = Some(e);
     }
+    pub(super) fn icon_button(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> egui::Response {
+        let response = ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("").min_size(egui::vec2(24., 21.)),
+            )
+            .on_hover_text(tip);
+        let c = response.rect.center();
+        let color = ui.style().interact(&response).fg_stroke.color;
+        let stroke = egui::Stroke::new(1.25, color);
+        let box_at = |x, y, w, h| egui::Rect::from_min_size(c + egui::vec2(x, y), egui::vec2(w, h));
+        let paint = ui.painter();
+        match icon {
+            "paste" => {
+                paint.rect_stroke(
+                    box_at(-5., -6., 10., 12.),
+                    1.,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                paint.rect_filled(box_at(-2.5, -7., 5., 3.), 1., color);
+            }
+            "eye" | "hide" => {
+                paint.line(
+                    vec![
+                        c + egui::vec2(-7., 0.),
+                        c + egui::vec2(-4., -3.5),
+                        c + egui::vec2(4., -3.5),
+                        c + egui::vec2(7., 0.),
+                        c + egui::vec2(4., 3.5),
+                        c + egui::vec2(-4., 3.5),
+                        c + egui::vec2(-7., 0.),
+                    ],
+                    stroke,
+                );
+                paint.circle_filled(c, 1.6, color);
+                if icon == "hide" {
+                    paint.line_segment([c + egui::vec2(-6., 6.), c + egui::vec2(6., -6.)], stroke);
+                }
+            }
+            _ => {
+                paint.rect_stroke(
+                    box_at(-6., -6., 9., 10.),
+                    1.,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                paint.rect_filled(
+                    box_at(-3., -3., 9., 10.),
+                    1.,
+                    ui.style().interact(&response).bg_fill,
+                );
+                paint.rect_stroke(
+                    box_at(-3., -3., 9., 10.),
+                    1.,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
+        response
+    }
     fn detail_line(ui: &mut Ui, label: &str, value: &str, query: &str) {
+        Self::detail_line_color(ui, label, value, query, ui.visuals().text_color());
+    }
+    fn detail_line_color(ui: &mut Ui, label: &str, value: &str, query: &str, color: Color32) {
         if value.is_empty() {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong(label);
-            theme::paint(ui, value, query);
-            if ui.small_button("Copiar").clicked() {
+            if Self::icon_button(ui, "copy", &format!("Copiar {label}"), true).clicked() {
                 ui.ctx().copy_text(value.to_owned());
             }
+            ui.add(egui::Label::new(RichText::new(label).strong().color(color)).wrap());
         });
+        theme::paint(ui, value, query);
     }
     fn details(&mut self, ui: &mut Ui) {
         let v = self.vault.as_ref().unwrap();
@@ -512,15 +587,7 @@ impl Cofre {
                 .filter(|e| e.parent() == Some(id) && !e.deleted())
                 .cloned()
                 .collect();
-            let mut edit = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(e.get("name"));
-                edit = ui.small_button("Editar equipamento").clicked();
-            });
-            if edit {
-                self.start_edit();
-                return;
-            }
+            ui.add(egui::Label::new(RichText::new(e.get("name")).heading()).wrap());
             if self.jump {
                 ui.scroll_to_cursor(Some(Align::Min));
                 self.jump = false;
@@ -542,16 +609,7 @@ impl Cofre {
                 ("model", "Modelo", Color32::from_rgb(183, 149, 235)),
                 ("notes", "Procedimentos", Color32::from_rgb(220, 159, 126)),
             ] {
-                if e.get(key).is_empty() {
-                    continue;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(label).color(tone).strong());
-                    theme::paint(ui, e.get(key), &self.query);
-                    if ui.small_button("Copiar").clicked() {
-                        ui.ctx().copy_text(e.get(key).to_owned());
-                    }
-                });
+                Self::detail_line_color(ui, label, e.get(key), &self.query, tone);
             }
             // No URL handler is launched by this offline build; addresses can be copied explicitly.
             ui.separator();
@@ -572,37 +630,43 @@ impl Cofre {
                     .show(ui, |ui| {
                         ui.strong(child.get("name"));
                         Self::detail_line(ui, "Usuário", child.get("username"), &self.query);
-                        ui.horizontal(|ui| {
-                            if self.shown == Some(child.id) {
-                                ui.label(child.get("password"));
-                            } else {
-                                ui.label("••••••••");
-                            }
-                            if ui
-                                .small_button(if self.shown == Some(child.id) {
-                                    "Ocultar"
+                        ui.horizontal_wrapped(|ui| {
+                            let shown = self.shown == Some(child.id);
+                            if Self::icon_button(
+                                ui,
+                                if shown { "hide" } else { "eye" },
+                                if shown {
+                                    "Ocultar senha"
                                 } else {
-                                    "Mostrar"
-                                })
-                                .clicked()
+                                    "Mostrar senha"
+                                },
+                                !child.get("password").is_empty(),
+                            )
+                            .clicked()
                             {
-                                self.shown = if self.shown == Some(child.id) {
-                                    None
-                                } else {
-                                    Some(child.id)
-                                };
+                                self.shown = if shown { None } else { Some(child.id) };
                                 self.dismiss_at = self.shown.map(|_| Instant::now());
                             }
-                            if ui
-                                .add_enabled(
-                                    !child.get("password").is_empty(),
-                                    egui::Button::new("Copiar senha").small(),
-                                )
-                                .clicked()
+                            if Self::icon_button(
+                                ui,
+                                "copy",
+                                "Copiar senha",
+                                !child.get("password").is_empty(),
+                            )
+                            .clicked()
                             {
                                 self.copy_secret(child.get("password"));
                             }
+                            ui.label("Senha");
                         });
+                        ui.add(
+                            egui::Label::new(if self.shown == Some(child.id) {
+                                child.get("password")
+                            } else {
+                                "••••••••"
+                            })
+                            .wrap(),
+                        );
                     });
             }
             return;
@@ -661,7 +725,24 @@ impl Cofre {
         secret: bool,
     ) -> egui::Response {
         let mut val = Zeroizing::new(e.get(key).to_owned());
-        ui.label(label);
+        let mut paste = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label);
+            paste = Self::icon_button(ui, "paste", &format!("Colar em {label}"), true).clicked();
+        });
+        if paste
+            && let Ok(mut clipboard) = arboard::Clipboard::new()
+            && let Ok(text) = clipboard.get_text()
+        {
+            let text = Zeroizing::new(text);
+            let value = if key == "notes" {
+                text
+            } else {
+                Zeroizing::new(text.replace(['\r', '\n'], " "))
+            };
+            e.set(key, &value, author);
+            val = value;
+        }
         let ed =
             if key == "notes" {
                 TextEdit::multiline(&mut *val).desired_rows(3).return_key(
@@ -1102,7 +1183,7 @@ impl Cofre {
                     ui.label("Use em Esqueci a senha. O código não abre um backup exportado.");
                     ui.monospace(code.as_str());
                     ui.horizontal(|ui| {
-                        if ui.button("Copiar código").clicked() {
+                        if Self::icon_button(ui, "copy", "Copiar código", true).clicked() {
                             self.copy_secret(&code);
                         }
                         close = ui.button("Já guardei").clicked();
