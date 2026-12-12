@@ -1,3 +1,4 @@
+mod blocks;
 mod columns;
 mod integration;
 mod text_labels;
@@ -512,79 +513,6 @@ impl Cofre {
                 )
             })
             .collect()
-    }
-    fn move_into(&mut self, id: Uuid, dest: Uuid) {
-        let mut v = self.vault.as_ref().unwrap().clone();
-        if !v.move_into(id, dest, &self.author) {
-            return;
-        }
-        match self.save_vault(v) {
-            Ok(()) => {
-                let v = self.vault.as_ref().unwrap();
-                let moved = &v.entries[&id];
-                if matches!(moved.get("kind"), "field" | "login") {
-                    self.shown = None;
-                } else if self.item == Some(id) || self.category == Some(id) {
-                    let category = if moved.get("kind") == "category" {
-                        id
-                    } else {
-                        dest
-                    };
-                    self.client = v.entries[&category].parent();
-                    self.category = Some(category);
-                    self.item = (moved.get("kind") == "device").then_some(id);
-                }
-                self.notice = "Movido.".into();
-            }
-            Err(e) => self.error(e),
-        }
-    }
-    fn reorder_details(&mut self, mut ids: Vec<Uuid>, from: Uuid, to: Uuid) {
-        if !Self::move_in_list(&mut ids, from, to) {
-            return;
-        }
-        let mut v = self.vault.as_ref().unwrap().clone();
-        for (i, id) in ids.into_iter().enumerate() {
-            v.entries
-                .get_mut(&id)
-                .unwrap()
-                .set("field_order", &i.to_string(), &self.author);
-        }
-        if let Err(e) = self.save_vault(v) {
-            self.error(e);
-        }
-    }
-    fn move_in_list(ids: &mut Vec<Uuid>, from: Uuid, to: Uuid) -> bool {
-        if from == to {
-            return false;
-        }
-        let (Some(a), Some(b)) = (
-            ids.iter().position(|x| *x == from),
-            ids.iter().position(|x| *x == to),
-        ) else {
-            return false;
-        };
-        ids.remove(a);
-        ids.insert(b, from);
-        true
-    }
-    fn reorder(&mut self, kind: &str, parent: Option<Uuid>, from: Uuid, to: Uuid) {
-        let mut ids: Vec<_> = self.rows(kind, parent).into_iter().map(|x| x.0).collect();
-        if !Self::move_in_list(&mut ids, from, to) {
-            return;
-        }
-        let mut v = self.vault.as_ref().unwrap().clone();
-        for (i, id) in ids.into_iter().enumerate() {
-            v.entries.get_mut(&id).unwrap().set(
-                &format!("@ord:{}", self.author),
-                &i.to_string(),
-                &self.author,
-            );
-        }
-        match self.save_vault(v) {
-            Ok(()) => self.set_order(Order::Custom),
-            Err(e) => self.error(e),
-        }
     }
 }
 impl Drop for Cofre {
