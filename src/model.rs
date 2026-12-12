@@ -108,6 +108,39 @@ impl Vault {
         self.entries.insert(id, e);
         id
     }
+    pub fn move_into(&mut self, id: Uuid, dest: Uuid, author: &str) -> bool {
+        let (Some(node), Some(container)) = (self.entries.get(&id), self.entries.get(&dest)) else {
+            return false;
+        };
+        if node.deleted()
+            || container.deleted()
+            || node.parent() == Some(dest)
+            || !matches!(
+                (node.get("kind"), container.get("kind")),
+                ("category", "client") | ("device", "category") | ("field" | "login", "device")
+            )
+        {
+            return false;
+        }
+        let detail = matches!(node.get("kind"), "field" | "login");
+        let order = if detail {
+            self.entries
+                .values()
+                .filter(|e| !e.deleted() && e.parent() == Some(dest))
+                .filter_map(|e| e.get("field_order").parse::<u32>().ok())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        } else {
+            0
+        };
+        let node = self.entries.get_mut(&id).unwrap();
+        node.set("parent", &dest.to_string(), author);
+        if detail {
+            node.set("field_order", &order.to_string(), author);
+        }
+        true
+    }
     pub fn changed(&mut self) {
         self.revision = Uuid::new_v4();
         self.modified = Utc::now();
@@ -155,5 +188,35 @@ impl Vault {
             }
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod organization_tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_category_preserves_descendants_and_rejects_unrelated_targets() {
+        let mut v = Vault::default();
+        let c1 = v.insert(Entry::new("client", "A", None, "test"));
+        let c2 = v.insert(Entry::new("client", "B", None, "test"));
+        let cat = v.insert(Entry::new("category", "Pasta", Some(c1), "test"));
+        let item = v.insert(Entry::new("device", "Ficha", Some(cat), "test"));
+        let copy = v.insert(Entry::new("category", "Destino", Some(c2), "test"));
+        let other = v.insert(Entry::new("device", "Outra ficha", Some(copy), "test"));
+        let login = v.insert(Entry::new("login", "Acesso", Some(item), "test"));
+        assert!(!v.move_into(cat, item, "test"));
+        assert!(!v.move_into(item, c2, "test"));
+        assert!(v.move_into(cat, c2, "test"));
+        assert_eq!(v.entries[&item].parent(), Some(cat));
+        assert!(v.move_into(item, copy, "test"));
+        assert!(v.move_into(login, other, "test"));
+        assert_eq!(v.entries[&login].parent(), Some(other));
+        assert!(!v.move_into(login, other, "test"));
+        v.entries
+            .get_mut(&item)
+            .unwrap()
+            .set("deleted", "1", "test");
+        assert!(!v.move_into(login, item, "test"));
     }
 }

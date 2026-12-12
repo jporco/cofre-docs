@@ -66,7 +66,7 @@ impl Columns {
             Self::file().ok_or_else(|| anyhow::anyhow!("Pasta de preferências indisponível."))?;
         Self::save_to(file, &self.preferred)
     }
-    fn save_to(file: PathBuf, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    pub(super) fn save_to(file: PathBuf, value: &impl serde::Serialize) -> anyhow::Result<()> {
         let dir = file.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;

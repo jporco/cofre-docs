@@ -137,6 +137,14 @@ pub(super) fn editable(r: egui::Response, original: &str, visible: String) -> eg
     activate(&r, Target::Caption(original.into()), &visible);
     r
 }
+fn action_caption(r: &egui::Response, target: Target, visible: &str) {
+    r.context_menu(|ui| {
+        if ui.button("Editar texto…").clicked() {
+            start(ui.ctx(), target, visible);
+            ui.close();
+        }
+    });
+}
 pub(super) fn button(ui: &mut Ui, text: &str, small: bool) -> egui::Response {
     let target = Target::Caption(text.into());
     if input(ui, &target, false, false) {
@@ -148,12 +156,8 @@ pub(super) fn button(ui: &mut Ui, text: &str, small: bool) -> egui::Response {
         widget = widget.small();
     }
     let r = ui.add(widget);
-    activate(&r, target, &visible);
-    if mode(ui.ctx()) {
-        ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())
-    } else {
-        r
-    }
+    action_caption(&r, target, &visible);
+    r
 }
 pub(super) fn color_label(
     ui: &mut Ui,
@@ -200,18 +204,8 @@ pub(super) fn menu<R>(
         );
     }
     let visible = caption(ui.ctx(), text);
-    if mode(ui.ctx()) {
-        let r = ui.button(&visible);
-        activate(&r, target, &visible);
-        return egui::InnerResponse::new(None, r);
-    }
     let out = ui.menu_button(&visible, add);
-    out.response.context_menu(|ui| {
-        if ui.button("Editar…").clicked() {
-            start(ui.ctx(), target, &visible);
-            ui.close();
-        }
-    });
+    action_caption(&out.response, target, &visible);
     out
 }
 pub(super) fn save(ctx: &egui::Context, edit: &LabelEdit) -> anyhow::Result<()> {

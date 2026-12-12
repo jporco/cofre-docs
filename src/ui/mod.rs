@@ -18,11 +18,41 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Order {
     Name,
     Recent,
     Custom,
+}
+impl Order {
+    fn load() -> Self {
+        crate::sgc::staging()
+            .and_then(|p| std::fs::read(p.join("order.json")).ok())
+            .filter(|b| b.len() < 64)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Self::Name)
+    }
+    fn save(self) -> anyhow::Result<()> {
+        let dir = crate::sgc::staging()
+            .ok_or_else(|| anyhow::anyhow!("Pasta de preferências indisponível."))?;
+        columns::Columns::save_to(dir.join("order.json"), &self)
+    }
+}
+const FIELD_TYPES: &[(&str, &str, &str)] = &[
+    ("text", "Campo vazio", "Novo campo"),
+    ("ip", "IP", "IP"),
+    ("password", "Senha", "Senha"),
+    ("name", "Nome", "Nome"),
+    ("model", "Modelo", "Modelo"),
+    ("version", "Versão", "Versão"),
+    ("url", "Link", "Link"),
+    ("note", "Texto longo", "Texto longo"),
+];
+fn field_default_name(format: &str) -> &str {
+    FIELD_TYPES
+        .iter()
+        .find(|(kind, _, _)| *kind == format)
+        .map_or("Novo campo", |(_, _, title)| *title)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -167,7 +197,7 @@ impl Cofre {
             clipboard: None,
             copied: None,
             idle: Instant::now(),
-            order: Order::Name,
+            order: Order::load(),
             create: None,
             leave: None,
             recovery_code: None,
@@ -341,17 +371,6 @@ impl Cofre {
         );
         self.draft = Some(Draft::new(m));
     }
-    fn add_detail(&mut self, kind: &str) {
-        self.add_typed_detail(
-            kind,
-            "",
-            if kind == "login" {
-                "Novo login"
-            } else {
-                "Novo campo"
-            },
-        );
-    }
     fn add_typed_detail(&mut self, kind: &str, format: &str, title: &str) {
         let Some(parent) = self.item else {
             return;
@@ -410,7 +429,15 @@ impl Cofre {
                     .as_ref()
                     .and_then(|v| v.entries.get(&e.id))
                     .map_or(
-                        e.get("name") != "Novo item"
+                        e.get("name")
+                            != match e.get("kind") {
+                                "field" => field_default_name(e.get("field_format")),
+                                "login" => "Novo login",
+                                _ => "Novo item",
+                            }
+                            || !e.get("value").is_empty()
+                            || !e.get("username").is_empty()
+                            || !e.get("password").is_empty()
                             || !e.get("color").is_empty()
                             || !e.get("notes").is_empty()
                             || !e.get("type").is_empty(),
@@ -450,7 +477,7 @@ impl Cofre {
         v.insert(e.clone());
         match self.save_vault(v) {
             Ok(()) => {
-                if self.admin.is_none() {
+                if self.admin.is_none() && !matches!(kind.as_str(), "field" | "login") {
                     self.navigate(&kind, id);
                 }
                 self.notice = "Alterações salvas.".into();
@@ -612,6 +639,14 @@ impl Cofre {
         self.admin = None;
         self.draft = None;
     }
+    fn set_order(&mut self, order: Order) {
+        if self.order != order {
+            self.order = order;
+            if let Err(e) = order.save() {
+                self.error(e);
+            }
+        }
+    }
     fn rows(&self, kind: &str, parent: Option<Uuid>) -> Vec<(Uuid, String, String, String)> {
         let v = self.vault.as_ref().unwrap();
         let mut rows: Vec<_> = v
@@ -644,19 +679,66 @@ impl Cofre {
             })
             .collect()
     }
-    fn reorder(&mut self, kind: &str, parent: Option<Uuid>, from: Uuid, to: Uuid) {
-        if from == to {
+    fn move_into(&mut self, id: Uuid, dest: Uuid) {
+        let mut v = self.vault.as_ref().unwrap().clone();
+        if !v.move_into(id, dest, &self.author) {
             return;
         }
-        let mut ids: Vec<_> = self.rows(kind, parent).into_iter().map(|x| x.0).collect();
+        match self.save_vault(v) {
+            Ok(()) => {
+                let v = self.vault.as_ref().unwrap();
+                let moved = &v.entries[&id];
+                if matches!(moved.get("kind"), "field" | "login") {
+                    self.shown = None;
+                } else if self.item == Some(id) || self.category == Some(id) {
+                    let category = if moved.get("kind") == "category" {
+                        id
+                    } else {
+                        dest
+                    };
+                    self.client = v.entries[&category].parent();
+                    self.category = Some(category);
+                    self.item = (moved.get("kind") == "device").then_some(id);
+                }
+                self.notice = "Movido.".into();
+            }
+            Err(e) => self.error(e),
+        }
+    }
+    fn reorder_details(&mut self, mut ids: Vec<Uuid>, from: Uuid, to: Uuid) {
+        if !Self::move_in_list(&mut ids, from, to) {
+            return;
+        }
+        let mut v = self.vault.as_ref().unwrap().clone();
+        for (i, id) in ids.into_iter().enumerate() {
+            v.entries
+                .get_mut(&id)
+                .unwrap()
+                .set("field_order", &i.to_string(), &self.author);
+        }
+        if let Err(e) = self.save_vault(v) {
+            self.error(e);
+        }
+    }
+    fn move_in_list(ids: &mut Vec<Uuid>, from: Uuid, to: Uuid) -> bool {
+        if from == to {
+            return false;
+        }
         let (Some(a), Some(b)) = (
             ids.iter().position(|x| *x == from),
             ids.iter().position(|x| *x == to),
         ) else {
-            return;
+            return false;
         };
         ids.remove(a);
         ids.insert(b, from);
+        true
+    }
+    fn reorder(&mut self, kind: &str, parent: Option<Uuid>, from: Uuid, to: Uuid) {
+        let mut ids: Vec<_> = self.rows(kind, parent).into_iter().map(|x| x.0).collect();
+        if !Self::move_in_list(&mut ids, from, to) {
+            return;
+        }
         let mut v = self.vault.as_ref().unwrap().clone();
         for (i, id) in ids.into_iter().enumerate() {
             v.entries.get_mut(&id).unwrap().set(
@@ -665,8 +747,9 @@ impl Cofre {
                 &self.author,
             );
         }
-        if let Err(e) = self.save_vault(v) {
-            self.error(e);
+        match self.save_vault(v) {
+            Ok(()) => self.set_order(Order::Custom),
+            Err(e) => self.error(e),
         }
     }
 }
