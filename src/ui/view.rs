@@ -228,79 +228,78 @@ impl Cofre {
             return;
         }
         let h = (ui.available_height() - 34.).max(310.);
-        let w = ui.available_width();
-        ui.horizontal_top(|ui| {
-            let narrow = w < 960.;
-            let cols = [
-                if narrow { 140. } else { 176. },
-                if narrow { 128. } else { 173. },
-                if narrow { 140. } else { 196. },
-            ];
-            for (i, (kind, title, parent)) in [
-                ("client", "Clientes", None),
-                ("category", "Categorias", self.client),
-                ("device", "Equipamentos", self.category),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(cols[i], h),
-                    egui::Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(cols[i]);
-                        ui.horizontal(|ui| {
-                            ui.strong(title);
-                            if self.draft.is_none()
-                                && (kind == "client" || parent.is_some())
-                                && ui.small_button("+").on_hover_text("Adicionar").clicked()
-                            {
-                                self.new_item(kind, parent);
-                            }
-                        });
-                        if i == 0 {
-                            egui::ComboBox::from_id_salt("ordem")
-                                .width(cols[i] - 12.)
-                                .selected_text(match self.order {
-                                    Order::Name => "Nome",
-                                    Order::Recent => "Última edição",
-                                    Order::Custom => "Personalizada",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.order, Order::Name, "Nome");
-                                    ui.selectable_value(
-                                        &mut self.order,
-                                        Order::Recent,
-                                        "Última edição",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.order,
-                                        Order::Custom,
-                                        "Personalizada",
-                                    );
-                                });
-                        }
-                        ui.separator();
-                        if kind != "client" && parent.is_none() {
-                            ui.weak("Selecione na coluna anterior.");
-                            return;
-                        }
-                        ScrollArea::vertical()
-                            .id_salt(kind)
-                            .max_height(h - 60.)
-                            .show(ui, |ui| self.list(ui, kind, parent, cols[i]));
-                    },
-                );
-                ui.separator();
-            }
-            ui.vertical(|ui| {
-                ui.set_min_width(200.);
-                ScrollArea::vertical()
-                    .id_salt("ficha")
-                    .max_height(h)
-                    .show(ui, |ui| self.details(ui));
+        let (area, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+        let (cols, failed) = self.columns.layout(ui, area);
+        if failed {
+            self.notice = "Não foi possível salvar as larguras das colunas.".into();
+        }
+        let mut left = area.left();
+        for (i, (kind, title, parent)) in [
+            ("client", "Clientes", None),
+            ("category", "Categorias", self.client),
+            ("device", "Equipamentos", self.category),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(left, area.top()), egui::vec2(cols[i], h));
+            left += cols[i] + super::columns::GAP;
+            let mut pane = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(kind)
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(Align::Min)),
+            );
+            pane.set_clip_rect(pane.clip_rect().intersect(rect));
+            let ui = &mut pane;
+            ui.set_width(cols[i]);
+            ui.horizontal(|ui| {
+                ui.strong(title);
+                if self.draft.is_none()
+                    && (kind == "client" || parent.is_some())
+                    && ui.small_button("+").on_hover_text("Adicionar").clicked()
+                {
+                    self.new_item(kind, parent);
+                }
             });
-        });
+            if i == 0 {
+                egui::ComboBox::from_id_salt("ordem")
+                    .width(cols[i] - 12.)
+                    .selected_text(match self.order {
+                        Order::Name => "Nome",
+                        Order::Recent => "Última edição",
+                        Order::Custom => "Personalizada",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.order, Order::Name, "Nome");
+                        ui.selectable_value(&mut self.order, Order::Recent, "Última edição");
+                        ui.selectable_value(&mut self.order, Order::Custom, "Personalizada");
+                    });
+            }
+            ui.separator();
+            if kind != "client" && parent.is_none() {
+                ui.weak("Selecione na coluna anterior.");
+                continue;
+            }
+            ScrollArea::vertical()
+                .id_salt(kind)
+                .max_height(h - 60.)
+                .show(ui, |ui| self.list(ui, kind, parent, cols[i]));
+        }
+        let rect = egui::Rect::from_min_max(egui::pos2(left, area.top()), area.max);
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("painel-ficha")
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        pane.set_clip_rect(pane.clip_rect().intersect(rect));
+        ScrollArea::vertical()
+            .id_salt("ficha")
+            .max_height(h)
+            .show(&mut pane, |ui| self.details(ui));
     }
     fn list(&mut self, ui: &mut Ui, kind: &str, parent: Option<Uuid>, width: f32) {
         let rows = self.rows(kind, parent);

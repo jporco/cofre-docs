@@ -1,3 +1,4 @@
+mod columns;
 mod integration;
 mod theme;
 mod view;
@@ -93,6 +94,7 @@ enum Admin {
     Security,
 }
 pub struct Cofre {
+    columns: columns::Columns,
     vault: Option<Vault>,
     store: Option<Store>,
     demo: bool,
@@ -127,6 +129,7 @@ impl Cofre {
     pub fn new(cc: &eframe::CreationContext<'_>, demo: bool, path: Option<PathBuf>) -> Self {
         theme::set(&cc.egui_ctx);
         let mut s = Self {
+            columns: columns::Columns::load(),
             vault: None,
             store: None,
             demo: false,
