@@ -275,15 +275,43 @@ impl Cofre {
         self.vault = Some(next);
         Ok(())
     }
+    fn edit_selected(&mut self) {
+        if let Some(id) = self.item.or(self.category).or(self.client)
+            && let Some(kind) = self
+                .vault
+                .as_ref()
+                .and_then(|v| v.entries.get(&id))
+                .map(|e| e.get("kind").to_owned())
+        {
+            self.edit_entry(&kind, id);
+        }
+    }
+    fn edit_entry(&mut self, kind: &str, id: Uuid) {
+        if self.draft.as_ref().is_some_and(Draft::dirty) {
+            self.notice = "Salve ou cancele a edição atual primeiro.".into();
+            return;
+        }
+        self.navigate(kind, id);
+        if kind == "device" {
+            self.start_edit();
+        } else {
+            self.create = self
+                .vault
+                .as_ref()
+                .and_then(|v| v.entries.get(&id))
+                .filter(|e| !e.deleted())
+                .cloned();
+        }
+    }
     fn start_edit(&mut self) {
         let Some(id) = self.item else {
             return;
         };
         let v = self.vault.as_ref().unwrap();
-        let mut m = BTreeMap::new();
-        if let Some(e) = v.entries.get(&id) {
-            m.insert(id, e.clone());
-        }
+        let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()) else {
+            return;
+        };
+        let mut m = BTreeMap::from([(id, e.clone())]);
         m.extend(
             v.entries
                 .values()

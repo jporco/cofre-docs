@@ -163,12 +163,14 @@ impl Cofre {
                 }
             }
             let editing = self.draft.is_some();
+            let can_edit = !editing && self.item.or(self.category).or(self.client).is_some();
+            let edit_key = can_edit && ui.input(|i| i.key_pressed(egui::Key::F2));
             if ui
-                .add_enabled(!editing && self.item.is_some(), egui::Button::new("✎"))
-                .on_hover_text("Editar ficha")
-                .clicked()
+                .add_enabled(can_edit, egui::Button::new("✎"))
+                .on_hover_text("Editar selecionado (F2)")
+                .clicked() || edit_key
             {
-                self.start_edit();
+                self.edit_selected();
             }
             if ui
                 .add_enabled(!editing, egui::Button::new("⚙"))
@@ -367,8 +369,18 @@ impl Cofre {
                         )
                     })
                     .inner;
-                if r.clicked() {
+                let mut edit = r.double_clicked();
+                if !edit && r.clicked() {
                     self.navigate(kind, id);
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Renomear / editar…").clicked() {
+                        ui.close();
+                        edit = true;
+                    }
+                });
+                if edit {
+                    self.edit_entry(kind, id);
                 }
                 if selected && self.jump {
                     r.scroll_to_me(Some(Align::Center));
@@ -427,7 +439,15 @@ impl Cofre {
                 .filter(|e| e.parent() == Some(id) && !e.deleted())
                 .cloned()
                 .collect();
-            ui.heading(e.get("name"));
+            let mut edit = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(e.get("name"));
+                edit = ui.small_button("Editar equipamento").clicked();
+            });
+            if edit {
+                self.start_edit();
+                return;
+            }
             if self.jump {
                 ui.scroll_to_cursor(Some(Align::Min));
                 self.jump = false;
@@ -520,6 +540,7 @@ impl Cofre {
             .map(|e| e.id)
         {
             ui.heading(v.entries[&id].get("name"));
+            Self::detail_line(ui, "Notas", v.entries[&id].get("notes"), &self.query);
             if ui.small_button("Editar categoria").clicked() {
                 self.create = self
                     .vault
@@ -531,6 +552,7 @@ impl Cofre {
         } else if let Some(id) = self.client {
             ui.heading(v.entries[&id].get("name"));
             ui.weak("Inventário cadastrado • não é monitoramento em tempo real");
+            Self::detail_line(ui, "Notas", v.entries[&id].get("notes"), &self.query);
             let cats = self.rows("category", Some(id));
             for (c, n, color, _) in cats {
                 let count = self.rows("device", Some(c)).len();
@@ -1166,43 +1188,56 @@ impl Cofre {
             let mut name = e.get("name").to_owned();
             let mut save = false;
             let mut cancel = false;
-            egui::Window::new("Editar cadastro")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label("Nome");
-                    ui.text_edit_singleline(&mut name);
-                    Self::palette(ui, &mut e, &self.author);
-                    if e.get("kind") == "client" {
-                        let options = self.rows("type", None);
-                        let selected = options
-                            .iter()
-                            .find(|t| t.0.to_string() == e.get("type"))
-                            .map(|t| t.1.as_str())
-                            .unwrap_or("Sem tipo");
-                        egui::ComboBox::from_id_salt("tipo")
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(e.get("type").is_empty(), "Sem tipo")
-                                    .clicked()
-                                {
-                                    e.set("type", "", &self.author);
+            egui::Window::new(match e.get("kind") {
+                "client" => "Editar cliente",
+                "category" => "Editar categoria",
+                "type" => "Editar tipo de cliente",
+                _ => "Editar cadastro",
+            })
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label("Nome");
+                let response = ui.add(TextEdit::singleline(&mut name).desired_width(315.));
+                if ui.data_mut(|d| !d.get_temp::<bool>(response.id.with(e.id)).unwrap_or(false)) {
+                    response.request_focus();
+                    ui.data_mut(|d| d.insert_temp(response.id.with(e.id), true));
+                }
+                if matches!(e.get("kind"), "client" | "category" | "type") {
+                    Self::efield(ui, &mut e, "notes", "Notas", &self.author, false);
+                }
+                Self::palette(ui, &mut e, &self.author);
+                if e.get("kind") == "client" {
+                    let options = self.rows("type", None);
+                    let selected = options
+                        .iter()
+                        .find(|t| t.0.to_string() == e.get("type"))
+                        .map(|t| t.1.as_str())
+                        .unwrap_or("Sem tipo");
+                    egui::ComboBox::from_id_salt("tipo")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(e.get("type").is_empty(), "Sem tipo")
+                                .clicked()
+                            {
+                                e.set("type", "", &self.author);
+                            }
+                            for (i, n, _, _) in options {
+                                let i = i.to_string();
+                                if ui.selectable_label(e.get("type") == i, n).clicked() {
+                                    e.set("type", &i, &self.author);
                                 }
-                                for (i, n, _, _) in options {
-                                    let i = i.to_string();
-                                    if ui.selectable_label(e.get("type") == i, n).clicked() {
-                                        e.set("type", &i, &self.author);
-                                    }
-                                }
-                            });
-                    }
-                    ui.horizontal(|ui| {
-                        cancel = ui.button("Cancelar").clicked();
-                        save = ui
-                            .add_enabled(!name.trim().is_empty(), egui::Button::new("Salvar"))
-                            .clicked();
-                    });
+                            }
+                        });
+                }
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancelar").clicked();
+                    save = ui
+                        .add_enabled(!name.trim().is_empty(), egui::Button::new("Salvar"))
+                        .clicked();
                 });
+            });
             e.set("name", name.trim(), &self.author);
             if save {
                 let id = e.id;
