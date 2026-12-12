@@ -13,6 +13,55 @@ pub struct Store {
     conn: Connection,
     pub path: PathBuf,
 }
+/// Stable per-user storage, unrelated to the checkout or the current directory.
+pub fn local_path() -> Result<PathBuf> {
+    Ok(crate::sgc::staging()
+        .context("Pasta de dados do usuário indisponível.")?
+        .join("privado")
+        .join("vault.cofre"))
+}
+
+pub fn local_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(
+                m.is_file(),
+                "O armazenamento local não é um arquivo normal."
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn prepare_local(path: &Path) -> Result<()> {
+    let dir = path.parent().context("Pasta de armazenamento inválida.")?;
+    let base = dir.parent().context("Pasta de dados inválida.")?;
+    fs::create_dir_all(base)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "A pasta privada não é um diretório normal."
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if local_exists(path)? {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
 fn keyed(path: &Path, password: &str, readonly: bool) -> Result<Connection> {
     ensure!(!password.is_empty(), "Informe a senha do arquivo.");
     let flags = if readonly {
@@ -102,6 +151,20 @@ impl Store {
     pub fn preview(path: &Path, password: &str) -> Result<Vault> {
         Ok(read(&keyed(path, password, true)?)?.0)
     }
+    pub fn import_local(
+        source: &Path,
+        destination: &Path,
+        password: &str,
+    ) -> Result<(Self, Vault)> {
+        ensure!(
+            !local_exists(destination)?,
+            "Já existe um cofre local. Desbloqueie e use Arquivo → Importar e sincronizar."
+        );
+        let vault = Self::preview(source, password)?;
+        prepare_local(destination)?;
+        let store = Self::create(destination, password, &vault)?;
+        Ok((store, vault))
+    }
     pub fn rollback_copy(&mut self, expected: uuid::Uuid) -> Result<PathBuf> {
         use std::io::Write;
         let dir = self
@@ -179,6 +242,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn private_import_is_independent_and_never_overwrites() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("backup.cofre");
+        let local = dir.path().join("app/privado/vault.cofre");
+        let password = "senha fictícia de teste";
+        let v = Vault::sample();
+        Store::create(&source, password, &v)?;
+        let before = fs::read(&source)?;
+        assert!(Store::import_local(&source, &local, "senha errada").is_err());
+        assert!(!local_exists(&local)?);
+        let (_, imported) = Store::import_local(&source, &local, password)?;
+        assert_eq!(imported.revision, v.revision);
+        assert_eq!(
+            fs::metadata(local.parent().unwrap())?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&local)?.permissions().mode() & 0o777, 0o600);
+        assert!(Store::import_local(&source, &local, password).is_err());
+        assert_eq!(fs::read(&source)?, before);
+        fs::remove_file(&source)?;
+        assert_eq!(Store::open(&local, password)?.1.id, v.id);
+        Ok(())
+    }
     #[test]
     fn encrypted_roundtrip_and_independent_backup() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -5,8 +5,8 @@ Cofre de documentação em Rust para Linux. O aplicativo não faz conexões de s
 ## Abrir
 
 - `./abrir.sh --demo`: abre a interface com dados fictícios, sem criar um cofre.
-- `./abrir.sh`: abre a tela para criar ou abrir um arquivo `.cofre`.
-- `./abrir.sh /caminho/arquivo.cofre`: pede a senha desse arquivo.
+- `./abrir.sh`: abre a tela para criar, importar ou desbloquear o cofre local. Criar pede só a senha mestra, sem seletor de pastas.
+- `./abrir.sh /caminho/arquivo.cofre`: oferece importar uma cópia para o armazenamento privado se ainda não houver um cofre local.
 - `cargo build --locked` e `cargo test --locked`: recompilar e testar. Para compilação inicial: Rust 1.95+, compilador C, Perl, make e bibliotecas de desenvolvimento usuais do Linux. O app usa o portal de arquivos do desktop para escolher arquivos; nenhum serviço remoto.
 
 ## Fluxo da interface
@@ -19,9 +19,11 @@ A engrenagem abre uma **tela dedicada**. Cadastro de clientes e de tipos já pod
 
 ## Arquivos, cópias e sincronização
 
+O cofre de trabalho é um banco SQLCipher na pasta de dados privada do aplicativo, por usuário do Linux, fora da pasta do código. A subpasta do cofre recebe permissão `0700` e o arquivo `0600`. Isso restringe outros usuários comuns, mas não impede que o mesmo usuário, um administrador ou malware com acesso suficiente copie o arquivo. A senha mestra protege os dados em repouso. O aplicativo não guarda nem recupera essa senha.
+
 - `Arquivo → Exportar backup` cria uma cópia criptografada independente, com senha escolhida na exportação. Não sobrescreve um arquivo existente.
-- Para restaurar, abra a cópia diretamente como outro cofre; mantenha o original intacto.
-- `Arquivo → Sincronizar com arquivo` compara duas cópias do mesmo cofre. Mudanças independentes são combinadas. Para divergências, pode sugerir as versões mais recentes ou revisar manualmente. Empates e remoção concorrente exigem revisão. As datas são registradas pelo relógio local: **não use ordem automática se algum relógio estiver errado**.
+- Para restaurar em uma instalação sem cofre local, use **Importar cofre**. O programa cria uma cópia local independente, não sobrescreve o cofre existente nem modifica o arquivo de origem. Depois de verificar a importação, você pode guardar ou apagar o arquivo de origem.
+- `Arquivo → Importar e sincronizar` compara duas cópias do mesmo cofre. Mudanças independentes são combinadas. Para divergências, pode sugerir as versões mais recentes ou revisar manualmente. Empates e remoção concorrente exigem revisão. As datas são registradas pelo relógio local: **não use ordem automática se algum relógio estiver errado**.
 - Antes de aplicar a sincronização, o programa salva uma cópia criptografada do estado anterior, na mesma pasta do arquivo atual. O arquivo selecionado não é modificado. Exporte o resultado para levar ao outro dispositivo.
 - Copie o arquivo com o cofre fechado ou use Exportar backup. Não abra a mesma base ativa em pasta de rede ou de sincronização remota.
 

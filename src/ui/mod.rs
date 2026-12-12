@@ -26,6 +26,7 @@ enum Order {
 enum Mode {
     Open,
     New,
+    Import,
     Export,
     Merge,
 }
@@ -154,7 +155,7 @@ impl Cofre {
         }
         if let Some(path) = path {
             s.file = Some(FileAction {
-                mode: Mode::Open,
+                mode: Mode::Import,
                 path,
                 password: Default::default(),
                 confirm: Default::default(),
@@ -214,20 +215,29 @@ impl Cofre {
             self.error(format!("Chave da integração indisponível: {e}"));
         }
     }
+    fn local_action(&mut self, mode: Mode) {
+        match crate::storage::local_path() {
+            Ok(path) => self.prompt_file(mode, path),
+            Err(e) => self.error(e),
+        }
+    }
+    fn prompt_file(&mut self, mode: Mode, path: PathBuf) {
+        self.file = Some(FileAction {
+            mode,
+            path,
+            password: Default::default(),
+            confirm: Default::default(),
+        });
+    }
     fn choose_file(&mut self, mode: Mode) {
         let d = rfd::FileDialog::new().add_filter("Cofre criptografado", &["cofre"]);
-        let p = if matches!(mode, Mode::New | Mode::Export) {
+        let p = if mode == Mode::Export {
             d.set_file_name("cofre-docs.cofre").save_file()
         } else {
             d.pick_file()
         };
         if let Some(path) = p {
-            self.file = Some(FileAction {
-                mode,
-                path,
-                password: Default::default(),
-                confirm: Default::default(),
-            });
+            self.prompt_file(mode, path);
         }
     }
     fn save_vault(&mut self, mut next: Vault) -> anyhow::Result<()> {

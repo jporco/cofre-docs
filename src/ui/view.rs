@@ -46,21 +46,7 @@ impl Cofre {
             || self.pending_lock;
         ui.add_enabled_ui(!modal, |ui| {
             if self.vault.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(90.);
-                    ui.label(RichText::new("cofre-docs").strong().size(17.));
-                    ui.label("Documentação local • offline");
-                    ui.add_space(12.);
-                    if ui.button("Abrir cofre…").clicked() {
-                        self.choose_file(Mode::Open);
-                    }
-                    if ui.button("Criar cofre…").clicked() {
-                        self.choose_file(Mode::New);
-                    }
-                    if ui.button("Ver demonstração fictícia").clicked() {
-                        self.demo();
-                    }
-                });
+                self.welcome(ui);
             } else {
                 self.top(ui);
                 ui.separator();
@@ -77,6 +63,50 @@ impl Cofre {
         }
         self.dialogs(&ctx);
         self.serve_integration(&ctx);
+    }
+    fn welcome(&mut self, ui: &mut Ui) {
+        let local = crate::storage::local_path().and_then(|p| crate::storage::local_exists(&p));
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.22).clamp(32., 130.));
+            ui.label(RichText::new("cofre-docs").strong().size(25.));
+            ui.add_space(5.);
+            ui.label("Cofre pessoal • criptografado • offline");
+            ui.add_space(22.);
+            match local {
+                Ok(true) => {
+                    if ui
+                        .add_sized([244., 30.], egui::Button::new("Desbloquear cofre"))
+                        .clicked()
+                    {
+                        self.local_action(Mode::Open);
+                    }
+                    ui.add_space(5.);
+                    ui.weak("Para importar outra cópia, desbloqueie e abra Arquivo.");
+                }
+                Ok(false) => {
+                    if ui
+                        .add_sized([244., 30.], egui::Button::new("Criar meu cofre"))
+                        .clicked()
+                    {
+                        self.local_action(Mode::New);
+                    }
+                    ui.add_space(5.);
+                    if ui
+                        .add_sized([244., 26.], egui::Button::new("Importar cofre…"))
+                        .clicked()
+                    {
+                        self.choose_file(Mode::Import);
+                    }
+                }
+                Err(e) => {
+                    ui.colored_label(Color32::LIGHT_RED, e.to_string());
+                }
+            }
+            ui.add_space(14.);
+            if ui.link("Ver demonstração fictícia").clicked() {
+                self.demo();
+            }
+        });
     }
     fn top(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -141,6 +171,13 @@ impl Cofre {
             {
                 self.admin = Some(Admin::Clients);
             }
+            if self.demo && ui.button("Sair da demonstração").clicked() {
+                self.lock();
+                return;
+            }
+            if self.demo {
+                return;
+            }
             ui.menu_button("Arquivo", |ui| {
                 if ui
                     .add_enabled(!editing, egui::Button::new("Exportar backup…"))
@@ -150,7 +187,7 @@ impl Cofre {
                     self.choose_file(Mode::Export);
                 }
                 if ui
-                    .add_enabled(!editing, egui::Button::new("Sincronizar com arquivo…"))
+                    .add_enabled(!editing, egui::Button::new("Importar e sincronizar…"))
                     .clicked()
                 {
                     ui.close();
@@ -737,23 +774,44 @@ impl Cofre {
             let mut submit = false;
             let mut cancel = false;
             egui::Window::new(match f.mode {
-                Mode::Open => "Abrir cofre",
-                Mode::New => "Criar cofre",
+                Mode::Open => "Desbloquear cofre",
+                Mode::New => "Criar meu cofre",
+                Mode::Import => "Importar cofre",
                 Mode::Export => "Exportar cópia criptografada",
                 Mode::Merge => "Sincronizar com arquivo",
             })
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(f.path.display().to_string());
-                ui.label("Senha do arquivo");
+                match f.mode {
+                    Mode::New => {
+                        ui.label("O cofre será guardado no espaço privado do aplicativo.");
+                    }
+                    Mode::Open => {}
+                    Mode::Import | Mode::Merge | Mode::Export => {
+                        ui.label(f.path.file_name().unwrap_or_default().to_string_lossy());
+                    }
+                }
+                ui.label(if matches!(f.mode, Mode::New | Mode::Open) {
+                    "Senha mestra"
+                } else {
+                    "Senha do arquivo"
+                });
                 secret_edit(ui, &mut f.password);
                 if matches!(f.mode, Mode::New | Mode::Export) {
                     ui.label("Repita a senha (mínimo 12 caracteres)");
                     secret_edit(ui, &mut f.confirm);
                 }
                 ui.horizontal(|ui| {
-                    submit = ui.button("Continuar").clicked();
+                    submit = ui
+                        .button(match f.mode {
+                            Mode::Open => "Desbloquear",
+                            Mode::New => "Criar cofre",
+                            Mode::Import => "Importar cópia",
+                            Mode::Export => "Exportar",
+                            Mode::Merge => "Comparar cópias",
+                        })
+                        .clicked();
                     cancel = ui.button("Cancelar").clicked();
                 });
             });
@@ -770,6 +828,9 @@ impl Cofre {
                             } else {
                                 self.vault.as_ref().unwrap().clone()
                             };
+                            if f.mode == Mode::New {
+                                crate::storage::prepare_local(&f.path)?;
+                            }
                             let s = Store::create(&f.path, &f.password, &v)?;
                             if f.mode == Mode::New {
                                 self.set_vault(v, Some(s), false);
@@ -777,7 +838,15 @@ impl Cofre {
                                 self.notice = "Backup criptografado exportado.".into();
                             }
                         }
+                        Mode::Import => {
+                            let path = crate::storage::local_path()?;
+                            let (store, v) = Store::import_local(&f.path, &path, &f.password)?;
+                            self.set_vault(v, Some(store), false);
+                            self.notice =
+                                "Cópia importada. O arquivo original não foi alterado.".into();
+                        }
                         Mode::Open => {
+                            crate::storage::prepare_local(&f.path)?;
                             let (s, v) = Store::open(&f.path, &f.password)?;
                             self.set_vault(v, Some(s), false);
                         }
