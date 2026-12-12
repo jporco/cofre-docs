@@ -45,7 +45,8 @@ impl Cofre {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leave = Some(Leave::App);
         }
-        let modal = self.recovery_code.is_some()
+        let modal = self.heading_edit.is_some()
+            || self.recovery_code.is_some()
             || self.file.is_some()
             || self.review.is_some()
             || self.delete.is_some()
@@ -272,12 +273,14 @@ impl Cofre {
             .and_then(|id| self.vault.as_ref()?.entries.get(&id))
             .map(|e| e.get("items_label").trim())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Itens")
+            .unwrap_or(self.columns.heading(2))
             .to_owned();
+        let clients_heading = self.columns.heading(0).to_owned();
+        let categories_heading = self.columns.heading(1).to_owned();
         let mut left = area.left();
         for (i, (kind, title, parent)) in [
-            ("client", "Clientes", None),
-            ("category", "Categorias", self.client),
+            ("client", clients_heading.as_str(), None),
+            ("category", categories_heading.as_str(), self.client),
             ("device", item_heading.as_str(), self.category),
         ]
         .into_iter()
@@ -309,24 +312,38 @@ impl Cofre {
                         ui.close();
                         self.new_item(kind, parent);
                     }
-                    if kind == "device" {
-                        if ui.button("Adicionar equipamento…").clicked() {
-                            ui.close();
-                            self.new_record(parent, true);
-                        }
-                        if let Some(id) = parent
-                            && ui.button("Personalizar título da coluna…").clicked()
-                        {
-                            ui.close();
-                            self.edit_entry("category", id);
-                        }
+                    if kind == "device" && ui.button("Adicionar equipamento…").clicked() {
+                        ui.close();
+                        self.new_record(parent, true);
                     }
                 });
             }
             let ui = &mut pane;
             ui.set_width(cols[i]);
             ui.horizontal(|ui| {
-                ui.strong(title);
+                let heading = ui
+                    .add(
+                        egui::Label::new(RichText::new(title).strong())
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!(
+                        "{title} · duplo clique ou botão direito para renomear"
+                    ));
+                let mut rename = heading.double_clicked();
+                heading.context_menu(|ui| {
+                    if ui.button("Renomear coluna…").clicked() {
+                        ui.close();
+                        rename = true;
+                    }
+                });
+                if rename {
+                    self.heading_edit = Some(HeadingEdit {
+                        index: i,
+                        category: if i == 2 { parent } else { None },
+                        value: title.to_owned(),
+                    });
+                }
                 if self.draft.is_none()
                     && (kind == "client" || parent.is_some())
                     && ui.small_button("+").on_hover_text("Adicionar").clicked()
@@ -1378,6 +1395,75 @@ impl Cofre {
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
+        if let Some(mut edit) = self.heading_edit.take() {
+            let mut save = enter && !esc;
+            let mut cancel = esc;
+            egui::Window::new("Renomear coluna")
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    if edit.category.is_some() {
+                        ui.weak("Vale apenas para esta categoria.");
+                    } else {
+                        ui.weak("Vale como título padrão neste dispositivo.");
+                    }
+                    let r = ui.add(
+                        TextEdit::singleline(&mut edit.value)
+                            .char_limit(60)
+                            .desired_width(240.),
+                    );
+                    if !ui.data_mut(|d| d.get_temp::<bool>(r.id.with("focused")).unwrap_or(false)) {
+                        r.request_focus();
+                        if let Some(mut state) = TextEdit::load_state(ui.ctx(), r.id) {
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(edit.value.chars().count()),
+                                )));
+                            TextEdit::store_state(ui.ctx(), r.id, state);
+                        }
+                        ui.data_mut(|d| d.insert_temp(r.id.with("focused"), true));
+                    }
+                    ui.horizontal(|ui| {
+                        save |= ui.button("Salvar").clicked();
+                        cancel |= ui.button("Cancelar").clicked();
+                        if ui.button("Usar padrão").clicked() {
+                            edit.value.clear();
+                            save = true;
+                        }
+                    });
+                    if save || cancel {
+                        ui.data_mut(|d| d.remove::<bool>(r.id.with("focused")));
+                    }
+                });
+            if !cancel && save {
+                let title: String = edit
+                    .value
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                let result = if let Some(id) = edit.category {
+                    let mut next = self.vault.as_ref().unwrap().clone();
+                    if let Some(e) = next.entries.get_mut(&id).filter(|e| !e.deleted()) {
+                        e.set("items_label", &title, &self.author);
+                        self.save_vault(next)
+                    } else {
+                        Err(anyhow::anyhow!("A categoria não está mais disponível."))
+                    }
+                } else {
+                    self.columns.rename(edit.index, &title)
+                };
+                if let Err(e) = result {
+                    self.error(e);
+                    self.heading_edit = Some(edit);
+                }
+            } else if !cancel {
+                self.heading_edit = Some(edit);
+            }
+            return;
+        }
         if let Some(leave) = self.leave {
             let mut save = enter && !esc;
             let mut discard = false;

@@ -1,6 +1,7 @@
 use eframe::egui;
 use std::{fs, io::Write, path::PathBuf};
 
+pub const HEADINGS: [&str; 3] = ["Clientes", "Categorias", "Itens"];
 const DEFAULT: [f32; 3] = [226., 173., 196.];
 const MIN: [f32; 3] = [130., 118., 135.];
 pub const GAP: f32 = 10.;
@@ -8,6 +9,7 @@ const DETAIL: f32 = 210.;
 
 pub struct Columns {
     preferred: [f32; 3],
+    headings: [String; 3],
     touched: bool,
 }
 impl Columns {
@@ -24,18 +26,51 @@ impl Columns {
                     .all(|(x, m)| x.is_finite() && *x >= m && *x <= 8192.)
             })
             .unwrap_or(DEFAULT);
+        let headings = Self::heading_file()
+            .and_then(|p| fs::read(p).ok().filter(|b| b.len() < 4096))
+            .and_then(|b| serde_json::from_slice::<[String; 3]>(&b).ok())
+            .filter(|values| {
+                values
+                    .iter()
+                    .all(|s| s.chars().count() <= 60 && !s.chars().any(char::is_control))
+            })
+            .unwrap_or_default();
         Self {
             preferred,
+            headings,
             touched: false,
         }
+    }
+    fn heading_file() -> Option<PathBuf> {
+        Some(crate::sgc::staging()?.join("column-titles.json"))
+    }
+    pub fn heading(&self, index: usize) -> &str {
+        let title = self.headings[index].trim();
+        if title.is_empty() {
+            HEADINGS[index]
+        } else {
+            title
+        }
+    }
+    pub fn rename(&mut self, index: usize, value: &str) -> anyhow::Result<()> {
+        let file = Self::heading_file()
+            .ok_or_else(|| anyhow::anyhow!("Pasta de preferências indisponível."))?;
+        let mut next = self.headings.clone();
+        next[index] = value.trim().to_owned();
+        Self::save_to(file, &next)?;
+        self.headings = next;
+        Ok(())
     }
     fn save(&self) -> anyhow::Result<()> {
         let file =
             Self::file().ok_or_else(|| anyhow::anyhow!("Pasta de preferências indisponível."))?;
+        Self::save_to(file, &self.preferred)
+    }
+    fn save_to(file: PathBuf, value: &impl serde::Serialize) -> anyhow::Result<()> {
         let dir = file.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, &self.preferred)?;
+        serde_json::to_writer(&mut tmp, value)?;
         tmp.flush()?;
         tmp.as_file().sync_all()?;
         tmp.persist(&file)?;

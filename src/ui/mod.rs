@@ -99,9 +99,15 @@ enum Admin {
     Integration,
     Security,
 }
+struct HeadingEdit {
+    index: usize,
+    category: Option<Uuid>,
+    value: String,
+}
 pub struct Cofre {
     window_size: crate::window_size::WindowSize,
     columns: columns::Columns,
+    heading_edit: Option<HeadingEdit>,
     vault: Option<Vault>,
     store: Option<Store>,
     demo: bool,
@@ -144,6 +150,7 @@ impl Cofre {
         let mut s = Self {
             window_size,
             columns: columns::Columns::load(),
+            heading_edit: None,
             vault: None,
             store: None,
             demo: false,
@@ -502,6 +509,7 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
+        self.heading_edit = None;
         self.focus_new_field = None;
         self.recovery_code = None;
         self.stop_integration();
