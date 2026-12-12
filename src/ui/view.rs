@@ -905,24 +905,13 @@ impl Cofre {
         });
         ui.separator();
         ScrollArea::vertical().show(ui, |ui| match self.admin {
-            Some(Admin::Clients) | Some(Admin::Types) => {
-                let kind = if matches!(self.admin, Some(Admin::Clients)) {
-                    "client"
-                } else {
-                    "type"
-                };
-                if ui
-                    .button(if kind == "client" {
-                        "+ Cliente"
-                    } else {
-                        "+ Tipo"
-                    })
-                    .clicked()
-                {
+            Some(Admin::Types) => self.client_groups(ui),
+            Some(Admin::Clients) => {
+                let kind = "client";
+                if ui.button("+ Cliente").clicked() {
                     self.new_item(kind, None);
                 }
-                if kind == "client"
-                    && self.store.is_some()
+                if self.store.is_some()
                     && crate::sgc::staging().is_some_and(|p| p.join("sgc-inventario.cms").is_file())
                     && ui.button("Importar inventário do SGC").clicked()
                 {
@@ -973,6 +962,97 @@ impl Cofre {
             }
             _ => {}
         });
+    }
+    fn client_groups(&mut self, ui: &mut Ui) {
+        if ui.button("+ Grupo").clicked() {
+            self.new_item("type", None);
+        }
+        ui.weak("Mover ou tirar do grupo não apaga a ficha.");
+        let groups = self.rows("type", None);
+        let clients = self.rows("client", None);
+        let destinations: Vec<_> = groups
+            .iter()
+            .map(|(id, name, _, _)| (id.to_string(), name.as_str()))
+            .collect();
+        let mut change = None;
+        let mut cards: Vec<_> = groups
+            .iter()
+            .map(|(id, name, color, _)| (Some(*id), id.to_string(), name.as_str(), color.as_str()))
+            .collect();
+        cards.push((None, String::new(), "Sem grupo", ""));
+        for (id, key, name, color) in cards {
+            let members = clients
+                .iter()
+                .filter(|(_, _, _, group)| {
+                    group == &key
+                        || id.is_none() && !destinations.iter().any(|(gid, _)| gid == group)
+                })
+                .collect::<Vec<_>>();
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(name)
+                            .strong()
+                            .color(theme::color(color, Color32::LIGHT_BLUE)),
+                    );
+                    ui.weak(format!("{} cliente(s)", members.len()));
+                    if let Some(gid) = id
+                        && ui.small_button("Editar grupo").clicked()
+                    {
+                        self.create = self
+                            .vault
+                            .as_ref()
+                            .and_then(|v| v.entries.get(&gid))
+                            .cloned();
+                    }
+                });
+                if members.is_empty() {
+                    ui.weak("Nenhum cliente neste grupo.");
+                }
+                for (cid, cname, _, current) in members {
+                    ui.push_id(*cid, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(cname);
+                            ui.menu_button("Mover para…", |ui| {
+                                let mut any = false;
+                                for (next, name) in &destinations {
+                                    if next != current {
+                                        any = true;
+                                        if ui.button(*name).clicked() {
+                                            change = Some((*cid, next.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                                if !any {
+                                    ui.weak("Não há outro grupo. Crie um em + Grupo.");
+                                }
+                            });
+                            if id.is_some() && ui.small_button("Tirar do grupo").clicked() {
+                                change = Some((*cid, String::new()));
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(4.);
+        }
+        if let Some((id, destination)) = change {
+            let mut v = self.vault.as_ref().unwrap().clone();
+            if let Some(e) = v.entries.get_mut(&id) {
+                e.set("type", &destination, &self.author);
+                match self.save_vault(v) {
+                    Ok(()) => {
+                        self.notice = if destination.is_empty() {
+                            "Cliente retirado do grupo. A ficha continua no cofre.".into()
+                        } else {
+                            "Cliente movido.".into()
+                        }
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
+        }
     }
     fn dialogs(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
         if let Some(leave) = self.leave {
