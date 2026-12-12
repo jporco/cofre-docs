@@ -114,6 +114,7 @@ pub struct Cofre {
     file: Option<FileAction>,
     review: Option<Review>,
     draft: Option<Draft>,
+    focus_new_field: Option<Uuid>,
     notice: String,
     author: String,
     shown: Option<Uuid>,
@@ -149,6 +150,7 @@ impl Cofre {
             file: None,
             review: None,
             draft: None,
+            focus_new_field: None,
             notice: String::new(),
             author: "Operador local".into(),
             shown: None,
@@ -330,6 +332,30 @@ impl Cofre {
         );
         self.draft = Some(Draft::new(m));
     }
+    fn add_detail(&mut self, kind: &str) {
+        let Some(parent) = self.item else {
+            return;
+        };
+        if self.draft.is_none() {
+            self.start_edit();
+        }
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        if draft.items.get(&parent).is_none_or(Entry::deleted) {
+            return;
+        }
+        let before = draft.items.clone();
+        let title = if kind == "login" {
+            "Novo login"
+        } else {
+            "Novo campo"
+        };
+        let entry = Entry::new(kind, title, Some(parent), &self.author);
+        self.focus_new_field = Some(entry.id);
+        draft.items.insert(entry.id, entry);
+        draft.commit(before);
+    }
     fn save_draft(&mut self) {
         let Some(d) = &self.draft else {
             return;
@@ -346,6 +372,7 @@ impl Cofre {
         match self.save_vault(next) {
             Ok(()) => {
                 self.draft = None;
+                self.focus_new_field = None;
                 self.shown = None;
                 self.notice = "Alterações salvas.".into();
             }
@@ -371,6 +398,7 @@ impl Cofre {
             })
     }
     fn discard_edit(&mut self) {
+        self.focus_new_field = None;
         if self.draft.take().is_some()
             && self.item.is_some_and(|id| {
                 self.vault
@@ -452,6 +480,7 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
+        self.focus_new_field = None;
         self.recovery_code = None;
         self.stop_integration();
         self.api_key = None;

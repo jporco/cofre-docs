@@ -285,6 +285,24 @@ impl Cofre {
                     .layout(egui::Layout::top_down(Align::Min)),
             );
             pane.set_clip_rect(pane.clip_rect().intersect(rect));
+            if self.draft.is_none() && (kind == "client" || parent.is_some()) {
+                let response = pane.interact(
+                    rect,
+                    pane.scope_id().with("criar-no-fundo"),
+                    egui::Sense::click(),
+                );
+                response.context_menu(|ui| {
+                    let label = match kind {
+                        "client" => "Adicionar cliente…",
+                        "category" => "Adicionar categoria…",
+                        _ => "Adicionar equipamento…",
+                    };
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        self.new_item(kind, parent);
+                    }
+                });
+            }
             let ui = &mut pane;
             ui.set_width(cols[i]);
             ui.horizontal(|ui| {
@@ -328,10 +346,38 @@ impl Cofre {
                 .layout(egui::Layout::top_down(Align::Min)),
         );
         pane.set_clip_rect(pane.clip_rect().intersect(rect));
-        ScrollArea::vertical()
-            .id_salt("ficha")
-            .max_height(h)
-            .show(&mut pane, |ui| self.details(ui));
+        let can_add_detail = self.item.is_some_and(|id| {
+            self.draft
+                .as_ref()
+                .and_then(|d| d.items.get(&id))
+                .or_else(|| self.vault.as_ref().and_then(|v| v.entries.get(&id)))
+                .is_some_and(|e| !e.deleted())
+        });
+        if can_add_detail {
+            let response = pane.interact(
+                rect,
+                pane.scope_id().with("adicionar-na-ficha"),
+                egui::Sense::click(),
+            );
+            response.context_menu(|ui| {
+                if ui.button("Adicionar login…").clicked() {
+                    ui.close();
+                    self.add_detail("login");
+                }
+                if ui.button("Adicionar campo personalizado…").clicked() {
+                    ui.close();
+                    self.add_detail("field");
+                }
+            });
+        }
+        if let Some(id) = self.item.filter(|_| self.draft.is_some()) {
+            self.edit(&mut pane, id);
+        } else {
+            ScrollArea::vertical()
+                .id_salt("ficha")
+                .max_height(h)
+                .show(&mut pane, |ui| self.details(ui));
+        }
     }
     fn list(&mut self, ui: &mut Ui, kind: &str, parent: Option<Uuid>, width: f32) {
         let rows = self.rows(kind, parent);
@@ -455,10 +501,6 @@ impl Cofre {
     fn details(&mut self, ui: &mut Ui) {
         let v = self.vault.as_ref().unwrap();
         if let Some(id) = self.item {
-            if self.draft.is_some() {
-                self.edit(ui, id);
-                return;
-            }
             let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()).cloned() else {
                 ui.weak("Selecione um equipamento.");
                 return;
@@ -609,7 +651,14 @@ impl Cofre {
             ui.weak("Selecione um cliente ou crie o primeiro no botão +.");
         }
     }
-    fn efield(ui: &mut Ui, e: &mut Entry, key: &str, label: &str, author: &str, secret: bool) {
+    fn efield(
+        ui: &mut Ui,
+        e: &mut Entry,
+        key: &str,
+        label: &str,
+        author: &str,
+        secret: bool,
+    ) -> egui::Response {
         let mut val = Zeroizing::new(e.get(key).to_owned());
         ui.label(label);
         let ed =
@@ -629,6 +678,7 @@ impl Cofre {
             state.clear_undoer();
             TextEdit::store_state(ui.ctx(), response.id, state);
         }
+        response
     }
     fn palette(ui: &mut Ui, e: &mut Entry, author: &str) {
         ui.label("Cor");
@@ -727,49 +777,98 @@ impl Cofre {
             }
         }
         let before = d.items.clone();
-        let e = d.items.get_mut(&id).unwrap();
-        for (k, label) in [
-            ("name", "Nome"),
-            ("ip", "IP"),
-            ("url", "Painel"),
-            ("model", "Modelo"),
-            ("notes", "Procedimentos"),
-        ] {
-            Self::efield(ui, e, k, label, &self.author, false);
-        }
-        Self::palette(ui, e, &self.author);
-        if ui.small_button("Remover equipamento").clicked() {
-            self.delete = Some(id);
-        }
         ui.separator();
-        ui.horizontal(|ui| {
-            if ui.small_button("+ Login").clicked() {
-                let e = Entry::new("login", "Novo login", Some(id), &self.author);
-                d.items.insert(e.id, e);
-            }
-            if ui.small_button("+ Campo").clicked() {
-                let e = Entry::new("field", "Novo campo", Some(id), &self.author);
-                d.items.insert(e.id, e);
-            }
-        });
-        for (key, e) in d
-            .items
-            .iter_mut()
-            .filter(|(k, e)| **k != id && !e.deleted())
-        {
-            ui.group(|ui| {
-                Self::efield(ui, e, "name", "Nome", &self.author, false);
-                if e.get("kind") == "login" {
-                    Self::efield(ui, e, "username", "Usuário", &self.author, false);
-                    Self::efield(ui, e, "password", "Senha", &self.author, true);
-                } else {
-                    Self::efield(ui, e, "value", "Valor", &self.author, false);
+        ScrollArea::vertical()
+            .id_salt("editor-campos")
+            .max_height((ui.clip_rect().bottom() - ui.cursor().top()).max(40.))
+            .show(ui, |ui| {
+                let e = d.items.get_mut(&id).unwrap();
+                ui.strong("Dados do equipamento");
+                for (k, label) in [
+                    ("name", "Nome"),
+                    ("ip", "IP"),
+                    ("url", "Painel"),
+                    ("model", "Modelo"),
+                    ("notes", "Procedimentos"),
+                ] {
+                    Self::efield(ui, e, k, label, &self.author, false);
                 }
-                if ui.small_button("Remover").clicked() {
-                    self.delete = Some(*key);
+                Self::palette(ui, e, &self.author);
+                if ui.small_button("Remover equipamento").clicked() {
+                    self.delete = Some(id);
+                }
+                for (kind, title, plus, hint) in [
+                    ("login", "Logins", "+ Login", "Nenhum login cadastrado."),
+                    (
+                        "field",
+                        "Campos personalizados",
+                        "+ Campo",
+                        "Nenhum campo personalizado.",
+                    ),
+                ] {
+                    ui.add_space(8.);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong(title);
+                        if ui.small_button(plus).clicked() {
+                            let e = Entry::new(
+                                kind,
+                                if kind == "login" {
+                                    "Novo login"
+                                } else {
+                                    "Novo campo"
+                                },
+                                Some(id),
+                                &self.author,
+                            );
+                            self.focus_new_field = Some(e.id);
+                            d.items.insert(e.id, e);
+                        }
+                    });
+                    let mut empty = true;
+                    for (key, e) in d
+                        .items
+                        .iter_mut()
+                        .filter(|(k, e)| **k != id && !e.deleted() && e.get("kind") == kind)
+                    {
+                        empty = false;
+                        ui.push_id(*key, |ui| {
+                            ui.group(|ui| {
+                                let name = Self::efield(ui, e, "name", "Nome", &self.author, false);
+                                if self.focus_new_field == Some(*key) {
+                                    self.focus_new_field = None;
+                                    name.request_focus();
+                                    name.scroll_to_me(Some(Align::Center));
+                                    if let Some(mut state) = TextEdit::load_state(ui.ctx(), name.id)
+                                    {
+                                        state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::two(
+                                                egui::text::CCursor::new(0),
+                                                egui::text::CCursor::new(
+                                                    e.get("name").chars().count(),
+                                                ),
+                                            ),
+                                        ));
+                                        TextEdit::store_state(ui.ctx(), name.id, state);
+                                    }
+                                }
+                                if kind == "login" {
+                                    Self::efield(ui, e, "username", "Usuário", &self.author, false);
+                                    Self::efield(ui, e, "password", "Senha", &self.author, true);
+                                } else {
+                                    Self::efield(ui, e, "value", "Valor", &self.author, false);
+                                }
+                                if ui.small_button("Remover").clicked() {
+                                    self.delete = Some(*key);
+                                }
+                            });
+                        });
+                    }
+                    if empty {
+                        ui.weak(hint);
+                    }
                 }
             });
-        }
         d.commit(before);
         if act == 1 {
             if self.has_unsaved_edit() {
