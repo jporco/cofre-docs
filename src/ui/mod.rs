@@ -1,5 +1,6 @@
 mod columns;
 mod integration;
+mod text_labels;
 mod theme;
 mod view;
 use crate::{
@@ -99,15 +100,9 @@ enum Admin {
     Integration,
     Security,
 }
-struct HeadingEdit {
-    index: usize,
-    category: Option<Uuid>,
-    value: String,
-}
 pub struct Cofre {
     window_size: crate::window_size::WindowSize,
     columns: columns::Columns,
-    heading_edit: Option<HeadingEdit>,
     vault: Option<Vault>,
     store: Option<Store>,
     demo: bool,
@@ -147,10 +142,10 @@ impl Cofre {
         window_size: crate::window_size::WindowSize,
     ) -> Self {
         theme::set(&cc.egui_ctx);
+        text_labels::load(&cc.egui_ctx);
         let mut s = Self {
             window_size,
             columns: columns::Columns::load(),
-            heading_edit: None,
             vault: None,
             store: None,
             demo: false,
@@ -509,7 +504,6 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
-        self.heading_edit = None;
         self.focus_new_field = None;
         self.recovery_code = None;
         self.stop_integration();

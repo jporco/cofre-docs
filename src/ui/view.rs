@@ -41,28 +41,41 @@ impl Cofre {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && (self.has_unsaved_edit() || self.leave.is_some()) {
+        if close_requested
+            && text_labels::active(&ctx).is_some_and(|mut edit| {
+                if !edit.changed() {
+                    return false;
+                }
+                edit.ask = true;
+                text_labels::put(&ctx, edit);
+                true
+            })
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if close_requested && (self.has_unsaved_edit() || self.leave.is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leave = Some(Leave::App);
         }
-        let modal = self.heading_edit.is_some()
-            || self.recovery_code.is_some()
+        let inline = text_labels::active(&ctx);
+        let modal = self.recovery_code.is_some()
             || self.file.is_some()
             || self.review.is_some()
             || self.delete.is_some()
             || self.create.is_some()
             || self.leave.is_some();
-        let (enter, esc) = if modal || self.draft.is_some() || self.admin.is_some() {
-            ctx.input_mut(|i| {
-                (
-                    i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                )
-            })
-        } else {
-            (false, false)
-        };
-        if !modal {
+        let (enter, esc) =
+            if modal || inline.is_some() || self.draft.is_some() || self.admin.is_some() {
+                ctx.input_mut(|i| {
+                    (
+                        i.modifiers.is_none()
+                            && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                    )
+                })
+            } else {
+                (false, false)
+            };
+        if !modal && inline.is_none() {
             if esc && self.draft.is_some() {
                 if self.has_unsaved_edit() {
                     self.leave = Some(Leave::Edit);
@@ -76,7 +89,7 @@ impl Cofre {
             }
         }
         let dialog_keys = modal;
-        let modal = modal || self.leave.is_some();
+        let modal = modal || self.leave.is_some() || inline.as_ref().is_some_and(|e| e.ask);
         ui.add_enabled_ui(!modal, |ui| {
             if self.vault.is_none() {
                 self.welcome(ui);
@@ -95,6 +108,13 @@ impl Cofre {
             ui.label(RichText::new(&self.notice).color(Color32::from_rgb(180, 207, 242)));
         }
         self.dialogs(&ctx, enter && dialog_keys, esc && dialog_keys);
+        if inline.is_some() {
+            self.finish_inline(&ctx, enter, esc);
+        }
+        if self.vault.is_none() {
+            text_labels::clear(&ctx);
+            text_labels::set_mode(&ctx, false);
+        }
         self.serve_integration(&ctx);
     }
     fn welcome(&mut self, ui: &mut Ui) {
@@ -103,7 +123,7 @@ impl Cofre {
             ui.add_space((ui.available_height() * 0.22).clamp(32., 130.));
             ui.label(RichText::new("cofre-docs").strong().size(25.));
             ui.add_space(5.);
-            ui.label("Cofre pessoal • criptografado • offline");
+            text_labels::label(ui, "Cofre pessoal • criptografado • offline", "label");
             ui.add_space(22.);
             match local {
                 Ok(true) => {
@@ -119,7 +139,11 @@ impl Cofre {
                     {
                         self.local_action(Mode::Recover);
                     }
-                    ui.weak("Para importar outra cópia, desbloqueie e abra Arquivo.");
+                    text_labels::label(
+                        ui,
+                        "Para importar outra cópia, desbloqueie e abra Arquivo.",
+                        "weak",
+                    );
                 }
                 Ok(false) => {
                     if ui
@@ -158,8 +182,18 @@ impl Cofre {
                         v.modified.with_timezone(&Local).format("%d/%m/%Y %H:%M:%S")
                     ));
             }
+            let inline_mode = text_labels::mode(ui.ctx());
+            if ui.add_enabled(self.draft.is_none() && text_labels::active(ui.ctx()).is_none(),
+                egui::Button::new("✎").selected(inline_mode))
+                .on_hover_text("Liga/desliga edição no lugar").clicked()
+            {
+                text_labels::set_mode(ui.ctx(),!inline_mode);
+            }
+            if self.draft.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) && text_labels::active(ui.ctx()).is_none() {
+                self.edit_selected();
+            }
             if self.admin.is_some() {
-                if ui.button("← Voltar").clicked() {
+                if text_labels::button(ui, "← Voltar", false).clicked() {
                     self.admin = None;
                 }
                 return;
@@ -195,15 +229,6 @@ impl Cofre {
                 }
             }
             let editing = self.draft.is_some();
-            let can_edit = !editing && self.item.or(self.category).or(self.client).is_some();
-            let edit_key = can_edit && ui.input(|i| i.key_pressed(egui::Key::F2));
-            if ui
-                .add_enabled(can_edit, egui::Button::new("✎"))
-                .on_hover_text("Editar selecionado (F2)")
-                .clicked() || edit_key
-            {
-                self.edit_selected();
-            }
             if ui
                 .add_enabled(!editing, egui::Button::new("⚙"))
                 .on_hover_text("Administração")
@@ -211,14 +236,14 @@ impl Cofre {
             {
                 self.admin = Some(Admin::Clients);
             }
-            if self.demo && ui.button("Sair da demonstração").clicked() {
+            if self.demo && text_labels::button(ui, "Sair da demonstração", false).clicked() {
                 self.lock();
                 return;
             }
             if self.demo {
                 return;
             }
-            ui.menu_button("Arquivo", |ui| {
+            text_labels::menu(ui, "Arquivo", |ui| {
                 if ui
                     .add_enabled(!editing, egui::Button::new("Exportar backup…"))
                     .clicked()
@@ -234,19 +259,19 @@ impl Cofre {
                     self.choose_file(Mode::Merge);
                 }
                 if crate::storage::local_path().is_ok_and(|p| !crate::storage::has_recovery(&p))
-                    && ui.button("Gerar código de recuperação…").clicked()
+                    && text_labels::button(ui, "Gerar código de recuperação…", false).clicked()
                 {
                     ui.close();
                     self.local_action(Mode::RecoverySetup);
                 }
-                if ui.button("Esquecer senha neste PC").clicked() {
+                if text_labels::button(ui, "Esquecer senha neste PC", false).clicked() {
                     ui.close();
                     self.notice = match crate::keyring::clear() {
                         Ok(()) => "Senha removida do chaveiro. O cofre continua aberto.".into(),
                         Err(_) => "Não consegui remover a senha do chaveiro. Confira no gerenciador de senhas do sistema.".into(),
                     };
                 }
-                if ui.button("Bloquear").clicked() {
+                if text_labels::button(ui, "Bloquear", false).clicked() {
                     ui.close();
                     if self.draft.as_ref().is_some_and(Draft::dirty) {
                         self.leave = Some(Leave::Lock);
@@ -312,7 +337,9 @@ impl Cofre {
                         ui.close();
                         self.new_item(kind, parent);
                     }
-                    if kind == "device" && ui.button("Adicionar equipamento…").clicked() {
+                    if kind == "device"
+                        && text_labels::button(ui, "Adicionar equipamento…", false).clicked()
+                    {
                         ui.close();
                         self.new_record(parent, true);
                     }
@@ -321,28 +348,17 @@ impl Cofre {
             let ui = &mut pane;
             ui.set_width(cols[i]);
             ui.horizontal(|ui| {
-                let heading = ui
-                    .add(
+                let target = text_labels::Target::Column(i, if i == 2 { parent } else { None });
+                if !text_labels::input(ui, &target, false, false) {
+                    let r = ui.add(
                         egui::Label::new(RichText::new(title).strong())
                             .truncate()
                             .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(format!(
-                        "{title} · duplo clique ou botão direito para renomear"
-                    ));
-                let mut rename = heading.double_clicked();
-                heading.context_menu(|ui| {
-                    if ui.button("Renomear coluna…").clicked() {
-                        ui.close();
-                        rename = true;
+                    );
+                    if r.double_clicked() {
+                        text_labels::start(ui.ctx(), target.clone(), title);
                     }
-                });
-                if rename {
-                    self.heading_edit = Some(HeadingEdit {
-                        index: i,
-                        category: if i == 2 { parent } else { None },
-                        value: title.to_owned(),
-                    });
+                    text_labels::activate(&r, target, title);
                 }
                 if self.draft.is_none()
                     && (kind == "client" || parent.is_some())
@@ -367,7 +383,7 @@ impl Cofre {
             }
             ui.separator();
             if kind != "client" && parent.is_none() {
-                ui.weak("Selecione na coluna anterior.");
+                text_labels::label(ui, "Selecione na coluna anterior.", "weak");
                 continue;
             }
             ScrollArea::vertical()
@@ -403,7 +419,7 @@ impl Cofre {
                 egui::Sense::click(),
             )
             .context_menu(|ui| {
-                if ui.button("Renomear / editar…").clicked() {
+                if ui.button("Editar…").clicked() {
                     ui.close();
                     self.edit_entry(kind, id);
                 }
@@ -416,15 +432,16 @@ impl Cofre {
                 egui::Sense::click(),
             );
             response.context_menu(|ui| {
-                if self.draft.is_none() && ui.button("Editar item…").clicked() {
+                if self.draft.is_none() && text_labels::button(ui, "Editar item…", false).clicked()
+                {
                     ui.close();
                     self.start_edit();
                 }
-                if ui.button("Adicionar login…").clicked() {
+                if text_labels::button(ui, "Adicionar login…", false).clicked() {
                     ui.close();
                     self.add_detail("login");
                 }
-                ui.menu_button("Adicionar campo", |ui| {
+                text_labels::menu(ui, "Adicionar campo", |ui| {
                     if let Some((format, title)) = Self::field_choices(ui) {
                         ui.close();
                         self.add_typed_detail("field", format, title);
@@ -481,6 +498,10 @@ impl Cofre {
                     Color32::LIGHT_BLUE
                 };
                 let accent = theme::color(&color, fallback);
+                let target = text_labels::Target::Entry(id, "name", "coluna");
+                if text_labels::input(ui, &target, false, false) {
+                    continue;
+                }
                 let r = ui
                     .horizontal(|ui| {
                         if matches!(self.order, Order::Custom) && self.draft.is_none() {
@@ -512,19 +533,18 @@ impl Cofre {
                         .on_hover_text(&name)
                     })
                     .inner;
-                let mut edit = r.double_clicked();
-                if !edit && r.clicked() {
+                if r.double_clicked()
+                    && !text_labels::mode(ui.ctx())
+                    && text_labels::active(ui.ctx()).is_none()
+                {
+                    self.edit_entry(kind, id);
+                } else if r.clicked()
+                    && !text_labels::mode(ui.ctx())
+                    && text_labels::active(ui.ctx()).is_none()
+                {
                     self.navigate(kind, id);
                 }
-                r.context_menu(|ui| {
-                    if ui.button("Renomear / editar…").clicked() {
-                        ui.close();
-                        edit = true;
-                    }
-                });
-                if edit {
-                    self.edit_entry(kind, id);
-                }
+                text_labels::activate(&r, target, &name);
                 if selected && self.jump {
                     r.scroll_to_me(Some(Align::Center));
                 }
@@ -634,21 +654,6 @@ impl Cofre {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
         response
     }
-    fn detail_line(ui: &mut Ui, label: &str, value: &str, query: &str) {
-        Self::detail_line_color(ui, label, value, query, ui.visuals().text_color());
-    }
-    fn detail_line_color(ui: &mut Ui, label: &str, value: &str, query: &str, color: Color32) {
-        if value.is_empty() {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if Self::icon_button(ui, "copy", &format!("Copiar {label}"), true).clicked() {
-                ui.ctx().copy_text(value.to_owned());
-            }
-            ui.add(egui::Label::new(RichText::new(label).strong().color(color)).wrap());
-        });
-        theme::paint(ui, value, query);
-    }
     fn field_choices(ui: &mut Ui) -> Option<(&'static str, &'static str)> {
         for (kind, label) in [
             ("text", "Campo vazio"),
@@ -757,20 +762,13 @@ impl Cofre {
             }
             ui.label(title);
         });
-        ui.add(
-            egui::Label::new(if self.shown == Some(e.id) {
-                e.get("password")
-            } else {
-                "••••••••"
-            })
-            .wrap(),
-        );
+        self.inline_entry(ui, e, "password", false, true);
     }
     fn details(&mut self, ui: &mut Ui) {
         let v = self.vault.as_ref().unwrap();
         if let Some(id) = self.item {
             let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()).cloned() else {
-                ui.weak("Selecione um item.");
+                text_labels::label(ui, "Selecione um item.", "weak");
                 return;
             };
             let mut children: Vec<_> = v
@@ -780,7 +778,7 @@ impl Cofre {
                 .cloned()
                 .collect();
             children.sort_by_key(|e| (e.get("field_order").parse::<u32>().unwrap_or(0), e.id));
-            ui.add(egui::Label::new(RichText::new(e.get("name")).heading()).wrap());
+            self.inline_entry(ui, &e, "name", true, false);
             if self.jump {
                 ui.scroll_to_cursor(Some(Align::Min));
                 self.jump = false;
@@ -810,11 +808,20 @@ impl Cofre {
                     Color32::from_rgb(220, 159, 126),
                 ),
             ] {
-                Self::detail_line_color(ui, label, e.get(key), &self.query, tone);
+                if !e.get(key).is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        if Self::icon_button(ui, "copy", &format!("Copiar {label}"), true).clicked()
+                        {
+                            ui.ctx().copy_text(e.get(key).into());
+                        }
+                        text_labels::color_label(ui, label, "strong", Some(tone));
+                    });
+                    self.inline_entry(ui, &e, key, false, false);
+                }
             }
             // No URL handler is launched by this offline build; addresses can be copied explicitly.
             ui.separator();
-            ui.strong("Acessos");
+            text_labels::label(ui, "Acessos", "strong");
             for (i, child) in children.into_iter().enumerate() {
                 if child.get("kind") == "field" {
                     Self::field_frame(i, child.get("field_format")).show(ui, |ui| {
@@ -822,12 +829,13 @@ impl Cofre {
                         if child.get("field_format") == "password" {
                             self.readonly_password(ui, &child, child.get("name"));
                         } else {
-                            Self::detail_line(
-                                ui,
-                                child.get("name"),
-                                child.get("value"),
-                                &self.query,
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                self.inline_entry(ui, &child, "name", false, false);
+                                if Self::icon_button(ui, "copy", "Copiar valor", true).clicked() {
+                                    ui.ctx().copy_text(child.get("value").into());
+                                }
+                            });
+                            self.inline_entry(ui, &child, "value", false, false);
                         }
                     });
                     continue;
@@ -841,8 +849,14 @@ impl Cofre {
                     .corner_radius(3)
                     .inner_margin(7)
                     .show(ui, |ui| {
-                        ui.strong(child.get("name"));
-                        Self::detail_line(ui, "Usuário", child.get("username"), &self.query);
+                        self.inline_entry(ui, &child, "name", true, false);
+                        ui.horizontal(|ui| {
+                            text_labels::label(ui, "Usuário", "strong");
+                            if Self::icon_button(ui, "copy", "Copiar usuário", true).clicked() {
+                                ui.ctx().copy_text(child.get("username").into());
+                            }
+                        });
+                        self.inline_entry(ui, &child, "username", false, false);
                         ui.horizontal_wrapped(|ui| {
                             let shown = self.shown == Some(child.id);
                             if Self::icon_button(
@@ -870,16 +884,9 @@ impl Cofre {
                             {
                                 self.copy_secret(child.get("password"));
                             }
-                            ui.label("Senha");
+                            text_labels::label(ui, "Senha", "label");
                         });
-                        ui.add(
-                            egui::Label::new(if self.shown == Some(child.id) {
-                                child.get("password")
-                            } else {
-                                "••••••••"
-                            })
-                            .wrap(),
-                        );
+                        self.inline_entry(ui, &child, "password", false, true);
                     });
             }
             return;
@@ -889,14 +896,24 @@ impl Cofre {
             .and_then(|id| v.entries.get(&id))
             .map(|e| e.id)
         {
-            ui.heading(v.entries[&id].get("name"));
-            Self::detail_line(ui, "Notas", v.entries[&id].get("notes"), &self.query);
+            self.inline_entry(ui, &v.entries[&id], "name", true, false);
+            if !v.entries[&id].get("notes").is_empty() {
+                text_labels::label(ui, "Notas", "strong");
+                self.inline_entry(ui, &v.entries[&id], "notes", false, false);
+            }
 
-            ui.weak("Selecione uma ficha ou use + para adicionar.");
+            text_labels::label(ui, "Selecione uma ficha ou use + para adicionar.", "weak");
         } else if let Some(id) = self.client {
-            ui.heading(v.entries[&id].get("name"));
-            ui.weak("Inventário cadastrado • não é monitoramento em tempo real");
-            Self::detail_line(ui, "Notas", v.entries[&id].get("notes"), &self.query);
+            self.inline_entry(ui, &v.entries[&id], "name", true, false);
+            text_labels::label(
+                ui,
+                "Inventário cadastrado • não é monitoramento em tempo real",
+                "weak",
+            );
+            if !v.entries[&id].get("notes").is_empty() {
+                text_labels::label(ui, "Notas", "strong");
+                self.inline_entry(ui, &v.entries[&id], "notes", false, false);
+            }
             let cats = self.rows("category", Some(id));
             for (c, n, color, _) in cats {
                 let count = self.rows("device", Some(c)).len();
@@ -912,8 +929,12 @@ impl Cofre {
                 }
             }
         } else {
-            ui.heading("Inventário");
-            ui.weak("Selecione um cliente ou crie o primeiro no botão +.");
+            text_labels::label(ui, "Inventário", "heading");
+            text_labels::label(
+                ui,
+                "Selecione um cliente ou crie o primeiro no botão +.",
+                "weak",
+            );
         }
     }
     fn efield(
@@ -963,9 +984,9 @@ impl Cofre {
         response
     }
     fn palette(ui: &mut Ui, e: &mut Entry, author: &str) {
-        ui.label("Cor");
+        text_labels::label(ui, "Cor", "label");
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Herdar").clicked() {
+            if text_labels::button(ui, "Herdar", true).clicked() {
                 e.set("color", "", author);
             }
             for hex in [
@@ -1021,7 +1042,7 @@ impl Cofre {
     fn edit(&mut self, ui: &mut Ui, id: Uuid) {
         let mut act = 0;
         let d = self.draft.as_mut().unwrap();
-        ui.strong("Editar ficha");
+        text_labels::label(ui, "Editar ficha", "strong");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!d.undo.is_empty(), egui::Button::new("↶ Desfazer"))
@@ -1066,7 +1087,7 @@ impl Cofre {
             .show(ui, |ui| {
                 let e = d.items.get_mut(&id).unwrap();
                 Self::field_frame(0, "name").show(ui, |ui| {
-                    ui.label("Nome do item");
+                    text_labels::label(ui, "Nome do item", "label");
                     Self::compact_field(ui, e, "name", "Nome", &self.author, false, false);
                 });
                 for (i, (key, label)) in [
@@ -1191,7 +1212,7 @@ impl Cofre {
                             }
                         });
                         row.response.context_menu(|ui| {
-                            if ui.button("Remover campo…").clicked() {
+                            if text_labels::button(ui, "Remover campo…", false).clicked() {
                                 ui.close();
                                 self.delete = Some(*key);
                             }
@@ -1199,11 +1220,15 @@ impl Cofre {
                     });
                 }
                 ui.add_space(4.);
-                ui.weak("Clique com o botão direito no espaço vazio para adicionar um campo.");
-                ui.menu_button("Mais opções", |ui| {
+                text_labels::label(
+                    ui,
+                    "Clique com o botão direito no espaço vazio para adicionar um campo.",
+                    "weak",
+                );
+                text_labels::menu(ui, "Mais opções", |ui| {
                     let e = d.items.get_mut(&item.id).unwrap();
                     Self::palette(ui, e, &self.author);
-                    if ui.small_button("Remover item…").clicked() {
+                    if text_labels::button(ui, "Remover item…", true).clicked() {
                         self.delete = Some(id);
                         ui.close();
                     }
@@ -1222,7 +1247,7 @@ impl Cofre {
         }
     }
     fn administration(&mut self, ui: &mut Ui) {
-        ui.heading("Administração");
+        text_labels::label(ui, "Administração", "heading");
         ui.horizontal(|ui| {
             for (tab, label) in [
                 (Admin::Clients, "Clientes"),
@@ -1230,15 +1255,14 @@ impl Cofre {
                 (Admin::Integration, "Integração"),
                 (Admin::Security, "Segurança"),
             ] {
-                if ui
-                    .selectable_label(
-                        self.admin.as_ref().is_some_and(|a| {
-                            std::mem::discriminant(a) == std::mem::discriminant(&tab)
-                        }),
-                        label,
-                    )
-                    .clicked()
-                {
+                let caption = text_labels::caption(ui.ctx(), label);
+                let r = ui.selectable_label(
+                    self.admin
+                        .as_ref()
+                        .is_some_and(|a| std::mem::discriminant(a) == std::mem::discriminant(&tab)),
+                    &caption,
+                );
+                if text_labels::editable(r, label, caption).clicked() {
                     self.admin = Some(tab);
                 }
             }
@@ -1248,12 +1272,12 @@ impl Cofre {
             Some(Admin::Types) => self.client_groups(ui),
             Some(Admin::Clients) => {
                 let kind = "client";
-                if ui.button("+ Cliente").clicked() {
+                if text_labels::button(ui, "+ Cliente", false).clicked() {
                     self.new_item(kind, None);
                 }
                 if self.store.is_some()
                     && crate::sgc::staging().is_some_and(|p| p.join("sgc-inventario.cms").is_file())
-                    && ui.button("Importar inventário do SGC").clicked()
+                    && text_labels::button(ui, "Importar inventário do SGC", false).clicked()
                 {
                     let mut next = self.vault.as_ref().unwrap().clone();
                     match crate::sgc::load(&mut next) {
@@ -1287,15 +1311,22 @@ impl Cofre {
             }
             Some(Admin::Integration) => self.integration_ui(ui),
             Some(Admin::Security) => {
-                ui.strong("Senha mestra");
+                text_labels::label(ui, "Senha mestra", "strong");
                 ui.label(
                     "Este é um cofre pessoal. Os logins das fichas não são contas do aplicativo.",
                 );
-                ui.label("As cópias exportadas continuam com a senha escolhida na exportação.");
-                if self.store.is_some() && ui.button("Trocar senha mestra…").clicked() {
+                text_labels::label(
+                    ui,
+                    "As cópias exportadas continuam com a senha escolhida na exportação.",
+                    "label",
+                );
+                if self.store.is_some()
+                    && text_labels::button(ui, "Trocar senha mestra…", false).clicked()
+                {
                     self.local_action(Mode::ChangePassword);
                 }
-                if self.store.is_some() && ui.button("Gerar novo código de recuperação…").clicked()
+                if self.store.is_some()
+                    && text_labels::button(ui, "Gerar novo código de recuperação…", false).clicked()
                 {
                     self.local_action(Mode::RecoverySetup);
                 }
@@ -1304,10 +1335,10 @@ impl Cofre {
         });
     }
     fn client_groups(&mut self, ui: &mut Ui) {
-        if ui.button("+ Grupo").clicked() {
+        if text_labels::button(ui, "+ Grupo", false).clicked() {
             self.new_item("type", None);
         }
-        ui.weak("Mover ou tirar do grupo não apaga a ficha.");
+        text_labels::label(ui, "Mover ou tirar do grupo não apaga a ficha.", "weak");
         let groups = self.rows("type", None);
         let clients = self.rows("client", None);
         let destinations: Vec<_> = groups
@@ -1337,7 +1368,7 @@ impl Cofre {
                     );
                     ui.weak(format!("{} cliente(s)", members.len()));
                     if let Some(gid) = id
-                        && ui.small_button("Editar grupo").clicked()
+                        && text_labels::button(ui, "Editar grupo", true).clicked()
                     {
                         self.create = self
                             .vault
@@ -1347,13 +1378,13 @@ impl Cofre {
                     }
                 });
                 if members.is_empty() {
-                    ui.weak("Nenhum cliente neste grupo.");
+                    text_labels::label(ui, "Nenhum cliente neste grupo.", "weak");
                 }
                 for (cid, cname, _, current) in members {
                     ui.push_id(*cid, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(cname);
-                            ui.menu_button("Mover para…", |ui| {
+                            text_labels::menu(ui, "Mover para…", |ui| {
                                 let mut any = false;
                                 for (next, name) in &destinations {
                                     if next != current {
@@ -1365,10 +1396,16 @@ impl Cofre {
                                     }
                                 }
                                 if !any {
-                                    ui.weak("Não há outro grupo. Crie um em + Grupo.");
+                                    text_labels::label(
+                                        ui,
+                                        "Não há outro grupo. Crie um em + Grupo.",
+                                        "weak",
+                                    );
                                 }
                             });
-                            if id.is_some() && ui.small_button("Tirar do grupo").clicked() {
+                            if id.is_some()
+                                && text_labels::button(ui, "Tirar do grupo", true).clicked()
+                            {
                                 change = Some((*cid, String::new()));
                             }
                         });
@@ -1394,76 +1431,131 @@ impl Cofre {
             }
         }
     }
-    fn dialogs(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
-        if let Some(mut edit) = self.heading_edit.take() {
-            let mut save = enter && !esc;
-            let mut cancel = esc;
-            egui::Window::new("Renomear coluna")
+    fn inline_entry(&self, ui: &mut Ui, e: &Entry, key: &'static str, heading: bool, secret: bool) {
+        let target = text_labels::Target::Entry(e.id, key, "ficha");
+        if text_labels::input(
+            ui,
+            &target,
+            secret,
+            key == "notes" || e.get("field_format") == "note",
+        ) {
+            return;
+        }
+        let value = e.get(key);
+        let shown = if secret && self.shown != Some(e.id) {
+            "••••••••"
+        } else if value.is_empty() {
+            "Vazio"
+        } else {
+            value
+        };
+        let rich = if heading {
+            RichText::new(shown).heading()
+        } else {
+            RichText::new(shown)
+        };
+        let r = if !heading && !secret && !self.query.trim().is_empty() && !value.is_empty() {
+            let area = ui
+                .vertical(|ui| theme::paint(ui, value, &self.query))
+                .response
+                .rect;
+            ui.interact(
+                area,
+                ui.scope_id().with(("inline-busca", e.id, key)),
+                egui::Sense::click(),
+            )
+        } else {
+            ui.add(egui::Label::new(rich).wrap().sense(egui::Sense::click()))
+        };
+        text_labels::activate(&r, target, value);
+    }
+    fn finish_inline(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
+        let Some(mut edit) = text_labels::active(ctx) else {
+            return;
+        };
+        let mut save = enter && !esc;
+        if edit.ask {
+            let mut discard = false;
+            let mut resume = esc;
+            egui::Window::new("Alterações não salvas")
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    if edit.category.is_some() {
-                        ui.weak("Vale apenas para esta categoria.");
-                    } else {
-                        ui.weak("Vale como título padrão neste dispositivo.");
-                    }
-                    let r = ui.add(
-                        TextEdit::singleline(&mut edit.value)
-                            .char_limit(60)
-                            .desired_width(240.),
-                    );
-                    if !ui.data_mut(|d| d.get_temp::<bool>(r.id.with("focused")).unwrap_or(false)) {
-                        r.request_focus();
-                        if let Some(mut state) = TextEdit::load_state(ui.ctx(), r.id) {
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::two(
-                                    egui::text::CCursor::new(0),
-                                    egui::text::CCursor::new(edit.value.chars().count()),
-                                )));
-                            TextEdit::store_state(ui.ctx(), r.id, state);
-                        }
-                        ui.data_mut(|d| d.insert_temp(r.id.with("focused"), true));
-                    }
+                    ui.label("Salvar a alteração deste campo?");
                     ui.horizontal(|ui| {
                         save |= ui.button("Salvar").clicked();
-                        cancel |= ui.button("Cancelar").clicked();
-                        if ui.button("Usar padrão").clicked() {
-                            edit.value.clear();
-                            save = true;
-                        }
+                        discard |= ui.button("Fechar sem salvar").clicked();
+                        resume |= ui.button("Continuar editando").clicked();
                     });
-                    if save || cancel {
-                        ui.data_mut(|d| d.remove::<bool>(r.id.with("focused")));
-                    }
                 });
-            if !cancel && save {
-                let title: String = edit
-                    .value
-                    .trim()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                let result = if let Some(id) = edit.category {
-                    let mut next = self.vault.as_ref().unwrap().clone();
-                    if let Some(e) = next.entries.get_mut(&id).filter(|e| !e.deleted()) {
-                        e.set("items_label", &title, &self.author);
-                        self.save_vault(next)
-                    } else {
-                        Err(anyhow::anyhow!("A categoria não está mais disponível."))
-                    }
-                } else {
-                    self.columns.rename(edit.index, &title)
-                };
-                if let Err(e) = result {
-                    self.error(e);
-                    self.heading_edit = Some(edit);
-                }
-            } else if !cancel {
-                self.heading_edit = Some(edit);
+            if resume {
+                text_labels::resume(ctx, edit);
+                return;
+            }
+            if discard {
+                text_labels::clear(ctx);
+                return;
+            }
+        } else if esc {
+            if edit.changed() {
+                edit.ask = true;
+                text_labels::put(ctx, edit);
+            } else {
+                text_labels::clear(ctx);
             }
             return;
         }
+        if !save {
+            return;
+        }
+        if !edit.changed() {
+            text_labels::clear(ctx);
+            return;
+        }
+        let result = match &edit.target {
+            text_labels::Target::Caption(_) => text_labels::save(ctx, &edit),
+            text_labels::Target::Column(i, None) => self.columns.rename(*i, edit.value.trim()),
+            text_labels::Target::Column(_, Some(id)) => {
+                self.commit_inline_entry(*id, "items_label", edit.value.trim())
+            }
+            text_labels::Target::Entry(id, key, _) => {
+                self.commit_inline_entry(*id, key, &edit.value)
+            }
+        };
+        match result {
+            Ok(()) => {
+                text_labels::clear(ctx);
+                self.notice = "Alteração salva.".into();
+            }
+            Err(e) => {
+                self.error(e);
+                text_labels::resume(ctx, edit);
+            }
+        }
+    }
+    fn commit_inline_entry(&mut self, id: Uuid, key: &str, value: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            key != "name" || !value.trim().is_empty(),
+            "Preencha o nome."
+        );
+        anyhow::ensure!(
+            !self.has_unsaved_edit(),
+            "Salve ou cancele a edição aberta primeiro."
+        );
+        let mut next = self
+            .vault
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Cofre bloqueado."))?
+            .clone();
+        let e = next
+            .entries
+            .get_mut(&id)
+            .filter(|e| !e.deleted())
+            .ok_or_else(|| anyhow::anyhow!("O registro não está mais disponível."))?;
+        e.set(key, value, &self.author);
+        self.save_vault(next)
+    }
+    fn dialogs(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
         if let Some(leave) = self.leave {
             let mut save = enter && !esc;
             let mut discard = false;
@@ -1472,11 +1564,11 @@ impl Cofre {
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label("O que tu quer fazer com as alterações?");
+                    text_labels::label(ui, "O que tu quer fazer com as alterações?", "label");
                     ui.horizontal_wrapped(|ui| {
                         save |= ui.button("Salvar").clicked();
-                        discard |= ui.button("Fechar sem salvar").clicked();
-                        cancel |= ui.button("Continuar editando").clicked();
+                        discard |= text_labels::button(ui, "Fechar sem salvar", false).clicked();
+                        cancel |= text_labels::button(ui, "Continuar editando", false).clicked();
                     });
                 });
             if cancel {
@@ -1506,14 +1598,22 @@ impl Cofre {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("Guarde este código fora do PC. Ele dá acesso ao cofre.");
-                    ui.label("Use em Esqueci a senha. O código não abre um backup exportado.");
+                    text_labels::label(
+                        ui,
+                        "Guarde este código fora do PC. Ele dá acesso ao cofre.",
+                        "label",
+                    );
+                    text_labels::label(
+                        ui,
+                        "Use em Esqueci a senha. O código não abre um backup exportado.",
+                        "label",
+                    );
                     ui.monospace(code.as_str());
                     ui.horizontal(|ui| {
                         if Self::icon_button(ui, "copy", "Copiar código", true).clicked() {
                             self.copy_secret(&code);
                         }
-                        close = ui.button("Já guardei").clicked();
+                        close = text_labels::button(ui, "Já guardei", false).clicked();
                     });
                 });
             if !(close || enter) {
@@ -1540,7 +1640,11 @@ impl Cofre {
             .show(ctx, |ui| {
                 match f.mode {
                     Mode::New => {
-                        ui.label("O cofre será guardado no espaço privado do aplicativo.");
+                        text_labels::label(
+                            ui,
+                            "O cofre será guardado no espaço privado do aplicativo.",
+                            "label",
+                        );
                     }
                     Mode::Open | Mode::Recover | Mode::RecoverySetup | Mode::ChangePassword => {}
                     Mode::Import | Mode::Merge | Mode::Export => {
@@ -1557,12 +1661,20 @@ impl Cofre {
                 secret_edit(ui, &mut f.password);
                 if matches!(f.mode, Mode::Import | Mode::ChangePassword) {
                     ui.add_space(7.);
-                    ui.label("Nova senha mestra");
+                    text_labels::label(ui, "Nova senha mestra", "label");
                     secret_edit(ui, &mut f.new_password);
                     if f.mode == Mode::Import {
-                        ui.weak("Só esta senha vai desbloquear o teu cofre local.");
+                        text_labels::label(
+                            ui,
+                            "Só esta senha vai desbloquear o teu cofre local.",
+                            "weak",
+                        );
                     } else {
-                        ui.label("A troca invalida o código antigo. Guarde o novo código.");
+                        text_labels::label(
+                            ui,
+                            "A troca invalida o código antigo. Guarde o novo código.",
+                            "label",
+                        );
                     }
                 }
                 if matches!(
@@ -1588,7 +1700,11 @@ impl Cofre {
                 ) {
                     ui.checkbox(&mut f.remember, "Lembrar senha neste PC");
                     if f.remember {
-                        ui.weak("Quem tiver acesso à tua sessão desbloqueada pode abrir o cofre.");
+                        text_labels::label(
+                            ui,
+                            "Quem tiver acesso à tua sessão desbloqueada pode abrir o cofre.",
+                            "weak",
+                        );
                     }
                 }
                 ui.horizontal(|ui| {
@@ -1756,7 +1872,7 @@ impl Cofre {
             };
             egui::Window::new("Revisão da sincronização").open(&mut review.show).default_width(510.).show(ctx,|ui|{
                 ui.label(format!("{} alteração(ões) combinável(is) • {} conflito(s)",p.accepted,p.conflicts.len()));
-                if ui.button("Usar as mais recentes").clicked(){
+                if text_labels::button(ui, "Usar as mais recentes", false).clicked(){
                     for (i,c) in p.conflicts.iter().enumerate(){if !c.manual{review.choices[i]=Some(c.newer_incoming());}}
                 }
                 ScrollArea::vertical().max_height(390.).show(ui,|ui|{
@@ -1777,7 +1893,7 @@ impl Cofre {
                         });
                     }
                 });
-                ui.weak("O outro arquivo não é alterado. Exporte o resultado para atualizar a outra instalação.");
+                text_labels::label(ui, "O outro arquivo não é alterado. Exporte o resultado para atualizar a outra instalação.", "weak");
                 apply=ui.add_enabled(review.choices.iter().all(Option::is_some),egui::Button::new("Aplicar ao cofre atual")).clicked();
             });
             if !esc && (apply || enter && review.choices.iter().all(Option::is_some)) {
@@ -1813,10 +1929,10 @@ impl Cofre {
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label("A remoção só vale depois de salvar a ficha.");
+                    text_labels::label(ui, "A remoção só vale depois de salvar a ficha.", "label");
                     ui.horizontal(|ui| {
-                        cancel |= ui.button("Voltar").clicked();
-                        confirm |= ui.button("Remover no rascunho").clicked();
+                        cancel |= text_labels::button(ui, "Voltar", false).clicked();
+                        confirm |= text_labels::button(ui, "Remover no rascunho", false).clicked();
                     });
                 });
             if confirm
@@ -1847,7 +1963,7 @@ impl Cofre {
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("Nome");
+                text_labels::label(ui, "Nome", "label");
                 let response = ui.add(TextEdit::singleline(&mut name).desired_width(315.));
                 if ui.data_mut(|d| !d.get_temp::<bool>(response.id.with(e.id)).unwrap_or(false)) {
                     response.request_focus();
