@@ -189,7 +189,7 @@ impl Cofre {
             || self.file.is_some()
             || self.create.is_some()
             || self.delete.is_some()
-            || self.pending_lock
+            || self.leave.is_some()
         {
             return api::error(
                 StatusCode::CONFLICT,

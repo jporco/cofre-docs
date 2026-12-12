@@ -87,6 +87,12 @@ struct Review {
     choices: Vec<Option<bool>>,
     show: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Edit,
+    Lock,
+    App,
+}
 enum Admin {
     Clients,
     Types,
@@ -117,7 +123,7 @@ pub struct Cofre {
     idle: Instant,
     order: Order,
     create: Option<Entry>,
-    pending_lock: bool,
+    leave: Option<Leave>,
     recovery_code: Option<Zeroizing<String>>,
     api: Option<crate::api::Api>,
     api_key: Option<crate::api::Credential>,
@@ -152,7 +158,7 @@ impl Cofre {
             idle: Instant::now(),
             order: Order::Name,
             create: None,
-            pending_lock: false,
+            leave: None,
             recovery_code: None,
             api: None,
             api_key: None,
@@ -346,6 +352,74 @@ impl Cofre {
             Err(e) => self.error(e),
         }
     }
+    fn has_unsaved_edit(&self) -> bool {
+        self.draft.as_ref().is_some_and(Draft::dirty)
+            || self.create.as_ref().is_some_and(|e| {
+                self.vault
+                    .as_ref()
+                    .and_then(|v| v.entries.get(&e.id))
+                    .map_or(
+                        e.get("name") != "Novo item"
+                            || !e.get("color").is_empty()
+                            || !e.get("notes").is_empty()
+                            || !e.get("type").is_empty(),
+                        |old| {
+                            old.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
+                                || e.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
+                        },
+                    )
+            })
+    }
+    fn discard_edit(&mut self) {
+        if self.draft.take().is_some()
+            && self.item.is_some_and(|id| {
+                self.vault
+                    .as_ref()
+                    .is_none_or(|v| !v.entries.contains_key(&id))
+            })
+        {
+            self.item = None;
+        }
+        self.create = None;
+        self.delete = None;
+    }
+    fn save_cadastro(&mut self) -> bool {
+        let Some(e) = self.create.take() else {
+            return true;
+        };
+        if e.get("name").trim().is_empty() {
+            self.notice = "Preencha o nome.".into();
+            self.create = Some(e);
+            return false;
+        }
+        let id = e.id;
+        let kind = e.get("kind").to_owned();
+        let mut v = self.vault.as_ref().unwrap().clone();
+        v.insert(e.clone());
+        match self.save_vault(v) {
+            Ok(()) => {
+                if self.admin.is_none() {
+                    self.navigate(&kind, id);
+                }
+                self.notice = "Alterações salvas.".into();
+                true
+            }
+            Err(e_save) => {
+                self.error(e_save);
+                self.create = Some(e);
+                false
+            }
+        }
+    }
+    fn finish_leave(&mut self, ctx: &egui::Context, leave: Leave) {
+        self.leave = None;
+        self.discard_edit();
+        match leave {
+            Leave::Edit => {}
+            Leave::Lock => self.lock(),
+            Leave::App => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
     fn error(&mut self, e: impl std::fmt::Display) {
         self.notice = e.to_string();
     }
@@ -392,7 +466,7 @@ impl Cofre {
         self.shown = None;
         self.admin = None;
         self.file = None;
-        self.pending_lock = false;
+        self.leave = None;
         self.create = None;
         self.delete = None;
         self.notice.clear();

@@ -39,12 +39,42 @@ impl Cofre {
         if self.vault.is_some() || self.copied.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && (self.has_unsaved_edit() || self.leave.is_some()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leave = Some(Leave::App);
+        }
         let modal = self.recovery_code.is_some()
             || self.file.is_some()
             || self.review.is_some()
             || self.delete.is_some()
             || self.create.is_some()
-            || self.pending_lock;
+            || self.leave.is_some();
+        let (enter, esc) = if modal || self.draft.is_some() || self.admin.is_some() {
+            ctx.input_mut(|i| {
+                (
+                    i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        } else {
+            (false, false)
+        };
+        if !modal {
+            if esc && self.draft.is_some() {
+                if self.has_unsaved_edit() {
+                    self.leave = Some(Leave::Edit);
+                } else {
+                    self.discard_edit();
+                }
+            } else if enter && self.draft.is_some() {
+                self.save_draft();
+            } else if esc && self.admin.is_some() {
+                self.admin = None;
+            }
+        }
+        let dialog_keys = modal;
+        let modal = modal || self.leave.is_some();
         ui.add_enabled_ui(!modal, |ui| {
             if self.vault.is_none() {
                 self.welcome(ui);
@@ -62,7 +92,7 @@ impl Cofre {
             ui.separator();
             ui.label(RichText::new(&self.notice).color(Color32::from_rgb(180, 207, 242)));
         }
-        self.dialogs(&ctx);
+        self.dialogs(&ctx, enter && dialog_keys, esc && dialog_keys);
         self.serve_integration(&ctx);
     }
     fn welcome(&mut self, ui: &mut Ui) {
@@ -217,7 +247,7 @@ impl Cofre {
                 if ui.button("Bloquear").clicked() {
                     ui.close();
                     if self.draft.as_ref().is_some_and(Draft::dirty) {
-                        self.pending_lock = true;
+                        self.leave = Some(Leave::Lock);
                     } else {
                         self.lock();
                     }
@@ -582,11 +612,14 @@ impl Cofre {
     fn efield(ui: &mut Ui, e: &mut Entry, key: &str, label: &str, author: &str, secret: bool) {
         let mut val = Zeroizing::new(e.get(key).to_owned());
         ui.label(label);
-        let ed = if key == "notes" {
-            TextEdit::multiline(&mut *val).desired_rows(3)
-        } else {
-            TextEdit::singleline(&mut *val).password(secret)
-        };
+        let ed =
+            if key == "notes" {
+                TextEdit::multiline(&mut *val).desired_rows(3).return_key(
+                    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter),
+                )
+            } else {
+                TextEdit::singleline(&mut *val).password(secret)
+            };
         let response = ui.add(ed.desired_width(f32::INFINITY));
         if response.changed() {
             e.set(key, &val, author);
@@ -739,10 +772,10 @@ impl Cofre {
         }
         d.commit(before);
         if act == 1 {
-            let fresh = !self.vault.as_ref().unwrap().entries.contains_key(&id);
-            self.draft = None;
-            if fresh {
-                self.item = None;
+            if self.has_unsaved_edit() {
+                self.leave = Some(Leave::Edit);
+            } else {
+                self.discard_edit();
             }
         }
         if act == 2 {
@@ -842,7 +875,42 @@ impl Cofre {
             _ => {}
         });
     }
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
+        if let Some(leave) = self.leave {
+            let mut save = enter && !esc;
+            let mut discard = false;
+            let mut cancel = esc;
+            egui::Window::new("Alterações não salvas")
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("O que tu quer fazer com as alterações?");
+                    ui.horizontal_wrapped(|ui| {
+                        save |= ui.button("Salvar").clicked();
+                        discard |= ui.button("Fechar sem salvar").clicked();
+                        cancel |= ui.button("Continuar editando").clicked();
+                    });
+                });
+            if cancel {
+                self.leave = None;
+            } else if discard {
+                self.finish_leave(ctx, leave);
+            } else if save {
+                let saved = if self.create.is_some() {
+                    self.save_cadastro()
+                } else {
+                    self.save_draft();
+                    self.draft.is_none()
+                };
+                if saved {
+                    self.finish_leave(ctx, leave);
+                } else {
+                    self.leave = None;
+                }
+            }
+            return;
+        }
+
         if let Some(code) = self.recovery_code.take() {
             let mut close = false;
             egui::Window::new("Código de recuperação")
@@ -860,9 +928,10 @@ impl Cofre {
                         close = ui.button("Já guardei").clicked();
                     });
                 });
-            if !close {
+            if !(close || enter) {
                 self.recovery_code = Some(code);
             }
+            return;
         }
         if let Some(mut f) = self.file.take() {
             let mut submit = false;
@@ -950,7 +1019,7 @@ impl Cofre {
                     cancel = ui.button("Cancelar").clicked();
                 });
             });
-            if submit {
+            if !esc && (submit || enter) {
                 let mut recovered = None;
                 let res = (|| -> anyhow::Result<()> {
                     match f.mode {
@@ -1087,9 +1156,10 @@ impl Cofre {
                         }
                     }
                 }
-            } else if !cancel {
+            } else if !cancel && !esc {
                 self.file = Some(f);
             }
+            return;
         }
         if let Some(mut review) = self.review.take() {
             let mut apply = false;
@@ -1122,7 +1192,7 @@ impl Cofre {
                 ui.weak("O outro arquivo não é alterado. Exporte o resultado para atualizar a outra instalação.");
                 apply=ui.add_enabled(review.choices.iter().all(Option::is_some),egui::Button::new("Aplicar ao cofre atual")).clicked();
             });
-            if apply {
+            if !esc && (apply || enter && review.choices.iter().all(Option::is_some)) {
                 let res = review
                     .plan
                     .take()
@@ -1143,46 +1213,38 @@ impl Cofre {
                     }
                     Err(e) => self.error(e),
                 }
-            } else if review.show {
+            } else if review.show && !esc {
                 self.review = Some(review);
             }
+            return;
         }
         if let Some(id) = self.delete {
+            let mut cancel = esc;
+            let mut confirm = enter && !esc;
             egui::Window::new("Confirmar remoção")
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label("A remoção só vale depois de salvar a ficha.");
                     ui.horizontal(|ui| {
-                        if ui.button("Voltar").clicked() {
-                            self.delete = None;
-                        }
-                        if ui.button("Remover no rascunho").clicked() {
-                            if let Some(d) = &mut self.draft {
-                                let before = d.items.clone();
-                                if let Some(e) = d.items.get_mut(&id) {
-                                    e.set("deleted", "1", &self.author);
-                                }
-                                d.commit(before);
-                            }
-                            self.delete = None;
-                        }
+                        cancel |= ui.button("Voltar").clicked();
+                        confirm |= ui.button("Remover no rascunho").clicked();
                     });
                 });
-        }
-        if self.pending_lock {
-            egui::Window::new("Alterações não salvas")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label("Descartar alterações e bloquear?");
-                    ui.horizontal(|ui| {
-                        if ui.button("Voltar").clicked() {
-                            self.pending_lock = false;
-                        }
-                        if ui.button("Descartar e bloquear").clicked() {
-                            self.lock();
-                        }
-                    });
-                });
+            if confirm
+                && !cancel
+                && let Some(d) = &mut self.draft
+            {
+                let before = d.items.clone();
+                if let Some(e) = d.items.get_mut(&id) {
+                    e.set("deleted", "1", &self.author);
+                }
+                d.commit(before);
+            }
+            if cancel || confirm {
+                self.delete = None;
+            }
+            return;
         }
         if let Some(mut e) = self.create.take() {
             let mut name = e.get("name").to_owned();
@@ -1239,24 +1301,15 @@ impl Cofre {
                 });
             });
             e.set("name", name.trim(), &self.author);
-            if save {
-                let id = e.id;
-                let kind = e.get("kind").to_owned();
-                let mut v = self.vault.as_ref().unwrap().clone();
-                v.insert(e.clone());
-                match self.save_vault(v) {
-                    Ok(()) => {
-                        if self.admin.is_none() {
-                            self.navigate(&kind, id);
-                        }
-                    }
-                    Err(err) => {
-                        self.error(err);
-                        self.create = Some(e);
-                    }
+            self.create = Some(e);
+            if cancel || esc {
+                if self.has_unsaved_edit() {
+                    self.leave = Some(Leave::Edit);
+                } else {
+                    self.discard_edit();
                 }
-            } else if !cancel {
-                self.create = Some(e);
+            } else if save || enter {
+                self.save_cadastro();
             }
         }
     }
