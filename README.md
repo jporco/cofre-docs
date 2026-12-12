@@ -19,7 +19,7 @@ A engrenagem abre uma **tela dedicada**. Cadastro de clientes e de tipos já pod
 
 ## Arquivos, cópias e sincronização
 
-O cofre de trabalho é um banco SQLCipher na pasta de dados privada do aplicativo, por usuário do Linux, fora da pasta do código. A subpasta do cofre recebe permissão `0700` e o arquivo `0600`. Isso restringe outros usuários comuns, mas não impede que o mesmo usuário, um administrador ou malware com acesso suficiente copie o arquivo. A senha mestra protege os dados em repouso. O aplicativo não guarda nem recupera essa senha.
+O cofre de trabalho é um banco SQLCipher na pasta de dados privada do aplicativo, por usuário do Linux, fora da pasta do código. A subpasta do cofre recebe permissão `0700` e o arquivo `0600`. Isso restringe outros usuários comuns, mas não impede que o mesmo usuário, um administrador ou malware com acesso suficiente copie o arquivo. A senha mestra protege os dados em repouso. Por padrão a senha não é guardada. As opções de chaveiro e recuperação são descritas abaixo.
 
 - `Arquivo → Exportar backup` cria uma cópia criptografada independente, com senha escolhida na exportação. Não sobrescreve um arquivo existente.
 - Para restaurar em uma instalação sem cofre local, use **Importar cofre**. O programa cria uma cópia local independente, não sobrescreve o cofre existente nem modifica o arquivo de origem. Depois de verificar a importação, você pode guardar ou apagar o arquivo de origem.
@@ -40,3 +40,9 @@ Endereço: `http://127.0.0.1:47631`. Cabeçalhos: `X-Cofre-Usuario: integracao-l
 O aplicativo pode importar um inventário criptografado preparado localmente. O botão **⚙ → Clientes → Importar inventário do SGC** aparece quando há uma carga compatível. A importação não sobrescreve fichas da mesma carga nem consulta ou modifica o SGC. Este repositório contém somente código e exemplos fictícios. Não envie cofres, credenciais, arquivos de clientes ou inventários ao Git.
 
 Os arquivos do código estão visíveis para consulta. O projeto ainda não declara uma licença de código.
+
+## Desbloqueio e recuperação
+
+- **Lembrar senha neste PC** é opcional e vem desmarcado. No Linux, usa `secret-tool` e o chaveiro Secret Service da sessão. Sem chaveiro disponível, informe a senha mestra normalmente. Para remover a senha salva use **Arquivo → Esquecer senha neste PC**. Quem controla a sessão desbloqueada pode abrir o cofre se a senha estiver lembrada.
+- O **código de recuperação** é aleatório, mostrado uma vez e permite recuperar acesso ao cofre local. Guarde-o fora do computador e nunca o publique. Use **Esqueci a senha** na tela inicial. Em cofres criados anteriormente, gere o código no menu **Arquivo**, digitando a senha mestra.
+- O código abre um registro de recuperação local criptografado, associado ao cofre. Não abre backups exportados, que usam a senha escolhida na exportação. Sem a senha e sem um código de recuperação funcional, não existe desbloqueio de emergência.

@@ -27,6 +27,8 @@ enum Mode {
     Open,
     New,
     Import,
+    Recover,
+    RecoverySetup,
     Export,
     Merge,
 }
@@ -35,6 +37,8 @@ struct FileAction {
     path: PathBuf,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
+    remember: bool,
+    recovery_opt_in: bool,
 }
 #[derive(Clone)]
 struct Draft {
@@ -111,6 +115,7 @@ pub struct Cofre {
     order: Order,
     create: Option<Entry>,
     pending_lock: bool,
+    recovery_code: Option<Zeroizing<String>>,
     api: Option<crate::api::Api>,
     api_key: Option<crate::api::Credential>,
     api_scope: crate::api::Scope,
@@ -144,6 +149,7 @@ impl Cofre {
             order: Order::Name,
             create: None,
             pending_lock: false,
+            recovery_code: None,
             api: None,
             api_key: None,
             api_scope: crate::api::Scope::Read,
@@ -159,7 +165,19 @@ impl Cofre {
                 path,
                 password: Default::default(),
                 confirm: Default::default(),
+                remember: false,
+                recovery_opt_in: true,
             });
+        }
+        if !demo
+            && s.file.is_none()
+            && let Ok(path) = crate::storage::local_path()
+            && crate::storage::local_exists(&path).unwrap_or(false)
+            && let Some(password) = crate::keyring::lookup()
+            && crate::storage::prepare_local(&path).is_ok()
+            && let Ok((store, vault)) = Store::open(&path, &password)
+        {
+            s.set_vault(vault, Some(store), false);
         }
         s
     }
@@ -227,6 +245,8 @@ impl Cofre {
             path,
             password: Default::default(),
             confirm: Default::default(),
+            remember: false,
+            recovery_opt_in: true,
         });
     }
     fn choose_file(&mut self, mode: Mode) {
@@ -324,6 +344,7 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
+        self.recovery_code = None;
         self.stop_integration();
         self.api_key = None;
         self.api_regenerate = false;

@@ -1,4 +1,5 @@
 mod api;
+mod keyring;
 mod merge;
 mod model;
 mod sgc;

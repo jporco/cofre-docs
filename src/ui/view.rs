@@ -39,7 +39,8 @@ impl Cofre {
         if self.vault.is_some() || self.copied.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        let modal = self.file.is_some()
+        let modal = self.recovery_code.is_some()
+            || self.file.is_some()
             || self.review.is_some()
             || self.delete.is_some()
             || self.create.is_some()
@@ -81,6 +82,11 @@ impl Cofre {
                         self.local_action(Mode::Open);
                     }
                     ui.add_space(5.);
+                    if crate::storage::local_path().is_ok_and(|p| crate::storage::has_recovery(&p))
+                        && ui.link("Esqueci a senha").clicked()
+                    {
+                        self.local_action(Mode::Recover);
+                    }
                     ui.weak("Para importar outra cópia, desbloqueie e abra Arquivo.");
                 }
                 Ok(false) => {
@@ -192,6 +198,19 @@ impl Cofre {
                 {
                     ui.close();
                     self.choose_file(Mode::Merge);
+                }
+                if crate::storage::local_path().is_ok_and(|p| !crate::storage::has_recovery(&p))
+                    && ui.button("Gerar código de recuperação…").clicked()
+                {
+                    ui.close();
+                    self.local_action(Mode::RecoverySetup);
+                }
+                if ui.button("Esquecer senha neste PC").clicked() {
+                    ui.close();
+                    self.notice = match crate::keyring::clear() {
+                        Ok(()) => "Senha removida do chaveiro. O cofre continua aberto.".into(),
+                        Err(_) => "Não consegui remover a senha do chaveiro. Confira no gerenciador de senhas do sistema.".into(),
+                    };
                 }
                 if ui.button("Bloquear").clicked() {
                     ui.close();
@@ -770,6 +789,27 @@ impl Cofre {
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(code) = self.recovery_code.take() {
+            let mut close = false;
+            egui::Window::new("Código de recuperação")
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Guarde este código fora do PC. Ele dá acesso ao cofre.");
+                    ui.label("Use em Esqueci a senha. O código não abre um backup exportado.");
+                    ui.monospace(code.as_str());
+                    ui.horizontal(|ui| {
+                        if ui.button("Copiar código").clicked() {
+                            self.copy_secret(&code);
+                        }
+                        close = ui.button("Já guardei").clicked();
+                    });
+                });
+            if !close {
+                self.recovery_code = Some(code);
+            }
+        }
         if let Some(mut f) = self.file.take() {
             let mut submit = false;
             let mut cancel = false;
@@ -777,6 +817,8 @@ impl Cofre {
                 Mode::Open => "Desbloquear cofre",
                 Mode::New => "Criar meu cofre",
                 Mode::Import => "Importar cofre",
+                Mode::Recover => "Recuperar acesso",
+                Mode::RecoverySetup => "Gerar código de recuperação",
                 Mode::Export => "Exportar cópia criptografada",
                 Mode::Merge => "Sincronizar com arquivo",
             })
@@ -787,20 +829,32 @@ impl Cofre {
                     Mode::New => {
                         ui.label("O cofre será guardado no espaço privado do aplicativo.");
                     }
-                    Mode::Open => {}
+                    Mode::Open | Mode::Recover | Mode::RecoverySetup => {}
                     Mode::Import | Mode::Merge | Mode::Export => {
                         ui.label(f.path.file_name().unwrap_or_default().to_string_lossy());
                     }
                 }
-                ui.label(if matches!(f.mode, Mode::New | Mode::Open) {
-                    "Senha mestra"
-                } else {
-                    "Senha do arquivo"
+                ui.label(match f.mode {
+                    Mode::New | Mode::Open | Mode::RecoverySetup => "Senha mestra",
+                    Mode::Recover => "Código de recuperação",
+                    _ => "Senha do arquivo",
                 });
                 secret_edit(ui, &mut f.password);
                 if matches!(f.mode, Mode::New | Mode::Export) {
                     ui.label("Repita a senha (mínimo 12 caracteres)");
                     secret_edit(ui, &mut f.confirm);
+                }
+                if matches!(f.mode, Mode::New | Mode::Import) {
+                    ui.checkbox(&mut f.recovery_opt_in, "Gerar código de recuperação");
+                }
+                if matches!(
+                    f.mode,
+                    Mode::Open | Mode::New | Mode::Import | Mode::Recover
+                ) {
+                    ui.checkbox(&mut f.remember, "Lembrar senha neste PC");
+                    if f.remember {
+                        ui.weak("Quem tiver acesso à tua sessão desbloqueada pode abrir o cofre.");
+                    }
                 }
                 ui.horizontal(|ui| {
                     submit = ui
@@ -808,6 +862,8 @@ impl Cofre {
                             Mode::Open => "Desbloquear",
                             Mode::New => "Criar cofre",
                             Mode::Import => "Importar cópia",
+                            Mode::Recover => "Recuperar acesso",
+                            Mode::RecoverySetup => "Gerar código",
                             Mode::Export => "Exportar",
                             Mode::Merge => "Comparar cópias",
                         })
@@ -816,6 +872,7 @@ impl Cofre {
                 });
             });
             if submit {
+                let mut recovered = None;
                 let res = (|| -> anyhow::Result<()> {
                     match f.mode {
                         Mode::New | Mode::Export => {
@@ -850,6 +907,19 @@ impl Cofre {
                             let (s, v) = Store::open(&f.path, &f.password)?;
                             self.set_vault(v, Some(s), false);
                         }
+                        Mode::RecoverySetup => {
+                            self.recovery_code =
+                                Some(crate::storage::enable_recovery(&f.path, &f.password)?);
+                        }
+                        Mode::Recover => {
+                            let password = crate::storage::recover(&f.path, &f.password)?;
+                            let (s, v) = Store::open(&f.path, &password)?;
+                            self.set_vault(v, Some(s), false);
+                            recovered = Some(password);
+                            self.notice =
+                                "Acesso recuperado. Guarde o código para a próxima abertura."
+                                    .into();
+                        }
                         Mode::Merge => {
                             let incoming = Store::preview(&f.path, &f.password)?;
                             let p = merge::compare(self.vault.as_ref().unwrap(), &incoming)?;
@@ -873,6 +943,35 @@ impl Cofre {
                 if let Err(e) = res {
                     self.error(e);
                     self.file = Some(f);
+                } else {
+                    if f.remember
+                        && matches!(
+                            f.mode,
+                            Mode::Open | Mode::New | Mode::Import | Mode::Recover
+                        )
+                    {
+                        self.notice = match crate::keyring::save(
+                            recovered
+                                .as_deref()
+                                .map_or(f.password.as_str(), String::as_str),
+                        ) {
+                            Ok(()) => "Senha guardada no chaveiro deste PC.".into(),
+                            Err(_) => "Cofre aberto, mas o chaveiro não guardou a senha.".into(),
+                        };
+                    }
+                    if f.recovery_opt_in
+                        && matches!(f.mode, Mode::New | Mode::Import)
+                        && let Ok(path) = crate::storage::local_path()
+                    {
+                        match crate::storage::enable_recovery(&path, &f.password) {
+                            Ok(code) => self.recovery_code = Some(code),
+                            Err(_) => {
+                                self.notice =
+                                    "Cofre aberto, mas o código não foi criado. Tente em Arquivo."
+                                        .into()
+                            }
+                        }
+                    }
                 }
             } else if !cancel {
                 self.file = Some(f);

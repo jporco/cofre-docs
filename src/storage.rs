@@ -110,6 +110,58 @@ fn read(c: &Connection) -> Result<(Vault, u32)> {
     );
     Ok((vault, version))
 }
+fn recovery_path(path: &Path) -> PathBuf {
+    path.with_file_name("recovery.cofre")
+}
+
+pub fn enable_recovery(path: &Path, master: &str) -> Result<Zeroizing<String>> {
+    let target = recovery_path(path);
+    ensure!(
+        !local_exists(&target)?,
+        "Já existe um código de recuperação neste cofre."
+    );
+    let (vault, _) = read(&keyed(path, master, true)?)?;
+    let code = Zeroizing::new(format!(
+        "{}-{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let dir = target.parent().context("Pasta privada indisponível.")?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+    let conn = keyed(&tmp, &code, false)?;
+    conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE recovery (id TEXT NOT NULL, secret TEXT NOT NULL);")?;
+    conn.execute(
+        "INSERT INTO recovery VALUES (?1,?2)",
+        params![vault.id.to_string(), master],
+    )?;
+    conn.close().map_err(|(_, e)| e)?;
+    fs::File::open(&tmp)?.sync_all()?;
+    tmp.persist_noclobber(&target)?;
+    #[cfg(unix)]
+    let _ = fs::File::open(dir).and_then(|f| f.sync_all());
+    Ok(code)
+}
+
+pub fn has_recovery(path: &Path) -> bool {
+    local_exists(&recovery_path(path)).unwrap_or(false)
+}
+pub fn recover(path: &Path, code: &str) -> Result<Zeroizing<String>> {
+    let code = code.trim();
+    let conn = keyed(&recovery_path(path), code, true)?;
+    let (id, master): (String, String) = conn
+        .query_row("SELECT id, secret FROM recovery", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|_| anyhow::anyhow!("Código incorreto ou recuperação indisponível."))?;
+    let master = Zeroizing::new(master);
+    let (vault, _) = read(&keyed(path, &master, true)?)?;
+    ensure!(
+        vault.id.to_string() == id,
+        "Este código não pertence ao cofre atual."
+    );
+    Ok(master)
+}
+
 impl Store {
     pub fn create(path: &Path, password: &str, data: &Vault) -> Result<Self> {
         ensure!(
@@ -242,6 +294,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_is_encrypted_and_verifies_code() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("vault.cofre");
+        let pass = "chave mestra fictícia para teste";
+        Store::create(&p, pass, &Vault::sample())?;
+        let code = enable_recovery(&p, pass)?;
+        let bytes = fs::read(recovery_path(&p))?;
+        for secret in [pass.as_bytes(), code.as_bytes()] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+        }
+        assert!(recover(&p, "código inválido").is_err());
+        assert_eq!(recover(&p, &code)?.as_str(), pass);
+        assert!(enable_recovery(&p, pass).is_err());
+        Ok(())
+    }
     #[test]
     #[cfg(unix)]
     fn private_import_is_independent_and_never_overwrites() -> Result<()> {
