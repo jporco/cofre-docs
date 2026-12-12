@@ -1,0 +1,40 @@
+# cofre-docs — primeira versão Linux
+
+Cofre de documentação em Rust para Linux. O aplicativo não faz conexões de saída; a integração HTTP opcional é local, desativada por padrão e indisponível com o cofre bloqueado. Protótipo sem auditoria externa nem permissões multiusuário.
+
+## Abrir
+
+- `./abrir.sh --demo`: abre a interface com dados fictícios, sem criar um cofre.
+- `./abrir.sh`: abre a tela para criar ou abrir um arquivo `.cofre`.
+- `./abrir.sh /caminho/arquivo.cofre`: pede a senha desse arquivo.
+- `cargo build --locked` e `cargo test --locked`: recompilar e testar. Para compilação inicial: Rust 1.95+, compilador C, Perl, make e bibliotecas de desenvolvimento usuais do Linux. O app usa o portal de arquivos do desktop para escolher arquivos; nenhum serviço remoto.
+
+## Fluxo da interface
+
+Clientes ficam à esquerda, agrupados por tipo. Ao selecionar, aparecem categorias, equipamentos e a ficha, em colunas. A ficha mostra a última alteração e o autor. A busca salta para a ficha e marca o termo em amarelo sem ocultar a lista; não pesquisa senhas. A ordem por nome, edição ou arraste está no menu da lista. A ordem arrastada não muda a data visível da ficha.
+
+O lápis abre um rascunho de edição. Dá para ter vários logins e campos extras por equipamento, escolher cor de paleta ou HEX, desfazer/refazer, cancelar, remover com confirmação e salvar. IP, URLs e usuários podem ser copiados. Senhas ficam ocultas, podem ser copiadas e o app tenta limpá-las após 30 segundos sem apagar conteúdo copiado depois; gerenciadores de histórico e o SO podem reter cópias. Para não criar comunicação externa neste MVP, o app copia os endereços, mas não abre automaticamente um navegador.
+
+A engrenagem abre uma **tela dedicada**. Cadastro de clientes e de tipos já pode ser criado e editado. O nome do perfil local é para autoria e ordem personalizada: **não é autenticação**. Grupos e permissões ainda não aplicam controle de segurança.
+
+## Arquivos, cópias e sincronização
+
+- `Arquivo → Exportar backup` cria uma cópia criptografada independente, com senha escolhida na exportação. Não sobrescreve um arquivo existente.
+- Para restaurar, abra a cópia diretamente como outro cofre; mantenha o original intacto.
+- `Arquivo → Sincronizar com arquivo` compara duas cópias do mesmo cofre. Mudanças independentes são combinadas. Para divergências, pode sugerir as versões mais recentes ou revisar manualmente. Empates e remoção concorrente exigem revisão. As datas são registradas pelo relógio local: **não use ordem automática se algum relógio estiver errado**.
+- Antes de aplicar a sincronização, o programa salva uma cópia criptografada do estado anterior, na mesma pasta do arquivo atual. O arquivo selecionado não é modificado. Exporte o resultado para levar ao outro dispositivo.
+- Copie o arquivo com o cofre fechado ou use Exportar backup. Não abra a mesma base ativa em pasta de rede ou de sincronização remota.
+
+Veja [arquitetura e próximos passos](docs/ARQUITETURA.md).
+
+## Integração local
+
+Abra o cofre e vá em **⚙ → Integração**. Escolha **Só leitura** ou **Leitura e escrita**, gere a chave e ative quando precisar. A chave não expira e é guardada no banco criptografado. Desativar fecha a porta sem apagar a chave; trocar a chave invalida a anterior e desativa a integração até nova ativação. Reiniciar, bloquear ou trocar de cofre fecha o acesso. Exportar para outro cofre não copia a chave; backups integrais do arquivo preservam a chave.
+
+Há três botões: **Copiar usuário**, **Copiar chave** e **Copiar instruções pra IA**. A chave de leitura pode consultar credenciais; a de escrita também pode gravar e remover registros. Não cole uma chave duradoura em chats ou sites. Use uma ferramenta local de confiança.
+
+Endereço: `http://127.0.0.1:47631`. Cabeçalhos: `X-Cofre-Usuario: integracao-local` e `Authorization: Bearer <chave>`. Requisições com origem de páginas web não são aceitas. Use GET/POST em `/v1/registros` e GET/PATCH/DELETE em `/v1/registros/<UUID>`. POST/PATCH esperam `application/json` e um objeto de campos de texto. Não há rota para exportar o arquivo ou administrar a própria chave pela API.
+
+O aplicativo pode importar um inventário criptografado preparado localmente. O botão **⚙ → Clientes → Importar inventário do SGC** aparece quando há uma carga compatível. A importação não sobrescreve fichas da mesma carga nem consulta ou modifica o SGC. Este repositório contém somente código e exemplos fictícios. Não envie cofres, credenciais, arquivos de clientes ou inventários ao Git.
+
+Os arquivos do código estão visíveis para consulta. O projeto ainda não declara uma licença de código.

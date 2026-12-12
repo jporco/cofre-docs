@@ -1,0 +1,989 @@
+use super::*;
+use crate::model::Field;
+
+impl eframe::App for Cofre {
+    fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
+        egui::Frame::new()
+            .fill(Color32::from_rgb(21, 24, 31))
+            .inner_margin(12)
+            .show(root, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.render(ui);
+            });
+    }
+}
+impl Cofre {
+    fn render(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.idle = Instant::now();
+        }
+        if self
+            .dismiss_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.shown = None;
+            self.dismiss_at = None;
+        }
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.clear_clip();
+        }
+        if self.vault.is_some() && self.idle.elapsed() >= Duration::from_secs(300) {
+            self.lock();
+            self.notice = "Bloqueado por inatividade. Edições não salvas foram descartadas.".into();
+        }
+        if self.vault.is_some() || self.copied.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let modal = self.file.is_some()
+            || self.review.is_some()
+            || self.delete.is_some()
+            || self.create.is_some()
+            || self.pending_lock;
+        ui.add_enabled_ui(!modal, |ui| {
+            if self.vault.is_none() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(90.);
+                    ui.label(RichText::new("cofre-docs").strong().size(17.));
+                    ui.label("Documentação local • offline");
+                    ui.add_space(12.);
+                    if ui.button("Abrir cofre…").clicked() {
+                        self.choose_file(Mode::Open);
+                    }
+                    if ui.button("Criar cofre…").clicked() {
+                        self.choose_file(Mode::New);
+                    }
+                    if ui.button("Ver demonstração fictícia").clicked() {
+                        self.demo();
+                    }
+                });
+            } else {
+                self.top(ui);
+                ui.separator();
+                if self.admin.is_some() {
+                    self.administration(ui);
+                } else {
+                    self.workspace(ui);
+                }
+            }
+        });
+        if !self.notice.is_empty() {
+            ui.separator();
+            ui.label(RichText::new(&self.notice).color(Color32::from_rgb(180, 207, 242)));
+        }
+        self.dialogs(&ctx);
+        self.serve_integration(&ctx);
+    }
+    fn top(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("cofre-docs").strong().size(17.));
+            if self.demo {
+                ui.label(RichText::new("DEMONSTRAÇÃO").color(Color32::LIGHT_BLUE));
+            } else if let Some(v) = &self.vault {
+                ui.weak(format!("Revisão {}", &v.revision.simple().to_string()[..8]))
+                    .on_hover_text(format!(
+                        "Última alteração: {}",
+                        v.modified.with_timezone(&Local).format("%d/%m/%Y %H:%M:%S")
+                    ));
+            }
+            if self.admin.is_some() {
+                if ui.button("← Voltar").clicked() {
+                    self.admin = None;
+                }
+                return;
+            }
+            let changed = ui
+                .add(
+                    TextEdit::singleline(&mut self.query)
+                        .hint_text("Buscar cliente, IP ou procedimento")
+                        .desired_width(225.),
+                )
+                .changed();
+            let hits = self.results();
+            let n = hits.len();
+            if changed {
+                self.cursor = 0;
+                if let Some(id) = hits.first() {
+                    self.jump_to(*id);
+                    self.jump = true;
+                }
+            }
+            if !self.query.is_empty() {
+                ui.label(if n == 0 {
+                    "Sem resultados".into()
+                } else {
+                    format!("{} / {}", self.cursor.min(n - 1) + 1, n)
+                });
+                let prev = ui.add_enabled(n > 0, egui::Button::new("‹")).clicked();
+                let next = ui.add_enabled(n > 0, egui::Button::new("›")).clicked();
+                if prev || next {
+                    self.cursor = (self.cursor + n + if prev { n - 1 } else { 1 }) % n;
+                    self.jump_to(hits[self.cursor]);
+                    self.jump = true;
+                }
+            }
+            let editing = self.draft.is_some();
+            if ui
+                .add_enabled(!editing && self.item.is_some(), egui::Button::new("✎"))
+                .on_hover_text("Editar ficha")
+                .clicked()
+            {
+                self.start_edit();
+            }
+            if ui
+                .add_enabled(!editing, egui::Button::new("⚙"))
+                .on_hover_text("Administração")
+                .clicked()
+            {
+                self.admin = Some(Admin::Clients);
+            }
+            ui.menu_button("Arquivo", |ui| {
+                if ui
+                    .add_enabled(!editing, egui::Button::new("Exportar backup…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.choose_file(Mode::Export);
+                }
+                if ui
+                    .add_enabled(!editing, egui::Button::new("Sincronizar com arquivo…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.choose_file(Mode::Merge);
+                }
+                if ui.button("Bloquear").clicked() {
+                    ui.close();
+                    if self.draft.as_ref().is_some_and(Draft::dirty) {
+                        self.pending_lock = true;
+                    } else {
+                        self.lock();
+                    }
+                }
+            });
+        });
+    }
+    fn workspace(&mut self, ui: &mut Ui) {
+        if self.vault.is_none() {
+            return;
+        }
+        let h = (ui.available_height() - 34.).max(310.);
+        let w = ui.available_width();
+        ui.horizontal_top(|ui| {
+            let narrow = w < 960.;
+            let cols = [
+                if narrow { 140. } else { 176. },
+                if narrow { 128. } else { 173. },
+                if narrow { 140. } else { 196. },
+            ];
+            for (i, (kind, title, parent)) in [
+                ("client", "Clientes", None),
+                ("category", "Categorias", self.client),
+                ("device", "Equipamentos", self.category),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(cols[i], h),
+                    egui::Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(cols[i]);
+                        ui.horizontal(|ui| {
+                            ui.strong(title);
+                            if self.draft.is_none()
+                                && (kind == "client" || parent.is_some())
+                                && ui.small_button("+").on_hover_text("Adicionar").clicked()
+                            {
+                                self.new_item(kind, parent);
+                            }
+                        });
+                        if i == 0 {
+                            egui::ComboBox::from_id_salt("ordem")
+                                .width(cols[i] - 12.)
+                                .selected_text(match self.order {
+                                    Order::Name => "Nome",
+                                    Order::Recent => "Última edição",
+                                    Order::Custom => "Personalizada",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.order, Order::Name, "Nome");
+                                    ui.selectable_value(
+                                        &mut self.order,
+                                        Order::Recent,
+                                        "Última edição",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.order,
+                                        Order::Custom,
+                                        "Personalizada",
+                                    );
+                                });
+                        }
+                        ui.separator();
+                        if kind != "client" && parent.is_none() {
+                            ui.weak("Selecione na coluna anterior.");
+                            return;
+                        }
+                        ScrollArea::vertical()
+                            .id_salt(kind)
+                            .max_height(h - 60.)
+                            .show(ui, |ui| self.list(ui, kind, parent, cols[i]));
+                    },
+                );
+                ui.separator();
+            }
+            ui.vertical(|ui| {
+                ui.set_min_width(200.);
+                ScrollArea::vertical()
+                    .id_salt("ficha")
+                    .max_height(h)
+                    .show(ui, |ui| self.details(ui));
+            });
+        });
+    }
+    fn list(&mut self, ui: &mut Ui, kind: &str, parent: Option<Uuid>, width: f32) {
+        let rows = self.rows(kind, parent);
+        let mut groups: Vec<(String, Vec<_>)> = vec![];
+        for row in rows {
+            let group = if kind == "client" {
+                Uuid::parse_str(&row.3)
+                    .ok()
+                    .and_then(|id| self.vault.as_ref()?.entries.get(&id))
+                    .filter(|e| !e.deleted())
+                    .map(|e| e.get("name").to_owned())
+                    .unwrap_or_else(|| "Sem tipo".into())
+            } else {
+                String::new()
+            };
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == group) {
+                g.1.push(row);
+            } else {
+                groups.push((group, vec![row]));
+            }
+        }
+        let mut move_it = None;
+        for (group, rows) in groups {
+            if !group.is_empty() {
+                ui.weak(group);
+            }
+            for (id, name, color, _) in rows {
+                let selected = match kind {
+                    "client" => self.client,
+                    "category" => self.category,
+                    _ => self.item,
+                } == Some(id);
+                let fallback = if kind == "device" {
+                    self.category
+                        .and_then(|id| self.vault.as_ref()?.entries.get(&id))
+                        .map(|e| theme::color(e.get("color"), Color32::LIGHT_BLUE))
+                        .unwrap_or(Color32::LIGHT_BLUE)
+                } else {
+                    Color32::LIGHT_BLUE
+                };
+                let accent = theme::color(&color, fallback);
+                let r = ui
+                    .horizontal(|ui| {
+                        if matches!(self.order, Order::Custom) && self.draft.is_none() {
+                            let drag = ui.add(egui::Label::new("⋮⋮").sense(egui::Sense::drag()));
+                            drag.dnd_set_drag_payload((kind.to_owned(), parent, id));
+                        }
+                        let fill = if selected {
+                            accent.gamma_multiply(0.17)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.add_sized(
+                            [width - 25., 24.],
+                            egui::Button::new(RichText::new(name).color(if selected {
+                                Color32::WHITE
+                            } else {
+                                accent
+                            }))
+                            .fill(fill)
+                            .stroke(egui::Stroke::new(
+                                1.,
+                                accent.gamma_multiply(if selected { 0.55 } else { 0.0 }),
+                            )),
+                        )
+                    })
+                    .inner;
+                if r.clicked() {
+                    self.navigate(kind, id);
+                }
+                if selected && self.jump {
+                    r.scroll_to_me(Some(Align::Center));
+                }
+                if let Some(p) = r.dnd_release_payload::<(String, Option<Uuid>, Uuid)>()
+                    && p.0 == kind
+                    && p.1 == parent
+                {
+                    move_it = Some((p.2, id));
+                }
+            }
+        }
+        if let Some((a, b)) = move_it {
+            self.reorder(kind, parent, a, b);
+        }
+    }
+    fn new_item(&mut self, kind: &str, parent: Option<Uuid>) {
+        if self.draft.is_some() {
+            return;
+        }
+        let e = Entry::new(kind, "Novo item", parent, &self.author);
+        let id = e.id;
+        if kind == "device" {
+            self.item = Some(id);
+            self.draft = Some(Draft::new(BTreeMap::from([(id, e)])));
+            return;
+        }
+        self.create = Some(e);
+    }
+    fn detail_line(ui: &mut Ui, label: &str, value: &str, query: &str) {
+        if value.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(label);
+            theme::paint(ui, value, query);
+            if ui.small_button("Copiar").clicked() {
+                ui.ctx().copy_text(value.to_owned());
+            }
+        });
+    }
+    fn details(&mut self, ui: &mut Ui) {
+        let v = self.vault.as_ref().unwrap();
+        if let Some(id) = self.item {
+            if self.draft.is_some() {
+                self.edit(ui, id);
+                return;
+            }
+            let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()).cloned() else {
+                ui.weak("Selecione um equipamento.");
+                return;
+            };
+            let children: Vec<_> = v
+                .entries
+                .values()
+                .filter(|e| e.parent() == Some(id) && !e.deleted())
+                .cloned()
+                .collect();
+            ui.heading(e.get("name"));
+            if self.jump {
+                ui.scroll_to_cursor(Some(Align::Min));
+                self.jump = false;
+            }
+            if let Some(f) = e.modified() {
+                ui.weak(format!(
+                    "Última alteração: {} • {}",
+                    f.changed.with_timezone(&Local).format("%d/%m/%Y %H:%M"),
+                    f.author
+                ));
+            }
+            if !self.query.is_empty() {
+                theme::paint(ui, e.get("name"), &self.query);
+            }
+            ui.separator();
+            for (key, label, tone) in [
+                ("ip", "IP", Color32::from_rgb(77, 197, 174)),
+                ("url", "Painel", Color32::from_rgb(110, 167, 247)),
+                ("model", "Modelo", Color32::from_rgb(183, 149, 235)),
+                ("notes", "Procedimentos", Color32::from_rgb(220, 159, 126)),
+            ] {
+                if e.get(key).is_empty() {
+                    continue;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(label).color(tone).strong());
+                    theme::paint(ui, e.get(key), &self.query);
+                    if ui.small_button("Copiar").clicked() {
+                        ui.ctx().copy_text(e.get(key).to_owned());
+                    }
+                });
+            }
+            // No URL handler is launched by this offline build; addresses can be copied explicitly.
+            ui.separator();
+            ui.strong("Acessos");
+            for child in children {
+                if child.get("kind") == "field" {
+                    Self::detail_line(ui, child.get("name"), child.get("value"), &self.query);
+                    continue;
+                }
+                if child.get("kind") != "login" {
+                    continue;
+                }
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(27, 32, 42))
+                    .stroke(egui::Stroke::new(1., Color32::from_rgb(54, 64, 81)))
+                    .corner_radius(3)
+                    .inner_margin(7)
+                    .show(ui, |ui| {
+                        ui.strong(child.get("name"));
+                        Self::detail_line(ui, "Usuário", child.get("username"), &self.query);
+                        ui.horizontal(|ui| {
+                            if self.shown == Some(child.id) {
+                                ui.label(child.get("password"));
+                            } else {
+                                ui.label("••••••••");
+                            }
+                            if ui
+                                .small_button(if self.shown == Some(child.id) {
+                                    "Ocultar"
+                                } else {
+                                    "Mostrar"
+                                })
+                                .clicked()
+                            {
+                                self.shown = if self.shown == Some(child.id) {
+                                    None
+                                } else {
+                                    Some(child.id)
+                                };
+                                self.dismiss_at = self.shown.map(|_| Instant::now());
+                            }
+                            if ui
+                                .add_enabled(
+                                    !child.get("password").is_empty(),
+                                    egui::Button::new("Copiar senha").small(),
+                                )
+                                .clicked()
+                            {
+                                self.copy_secret(child.get("password"));
+                            }
+                        });
+                    });
+            }
+            return;
+        }
+        if let Some(id) = self
+            .category
+            .and_then(|id| v.entries.get(&id))
+            .map(|e| e.id)
+        {
+            ui.heading(v.entries[&id].get("name"));
+            if ui.small_button("Editar categoria").clicked() {
+                self.create = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.entries.get(&id))
+                    .cloned();
+            }
+            ui.weak("Selecione uma ficha ou use + para adicionar.");
+        } else if let Some(id) = self.client {
+            ui.heading(v.entries[&id].get("name"));
+            ui.weak("Inventário cadastrado • não é monitoramento em tempo real");
+            let cats = self.rows("category", Some(id));
+            for (c, n, color, _) in cats {
+                let count = self.rows("device", Some(c)).len();
+                let tone = theme::color(&color, Color32::LIGHT_BLUE);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(format!("{n} · {count}")).color(tone))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.navigate("category", c);
+                }
+            }
+            if ui.small_button("Editar cliente").clicked() {
+                self.create = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.entries.get(&id))
+                    .cloned();
+            }
+        } else {
+            ui.heading("Inventário");
+            ui.weak("Selecione um cliente ou crie o primeiro no botão +.");
+        }
+    }
+    fn efield(ui: &mut Ui, e: &mut Entry, key: &str, label: &str, author: &str, secret: bool) {
+        let mut val = Zeroizing::new(e.get(key).to_owned());
+        ui.label(label);
+        let ed = if key == "notes" {
+            TextEdit::multiline(&mut *val).desired_rows(3)
+        } else {
+            TextEdit::singleline(&mut *val).password(secret)
+        };
+        let response = ui.add(ed.desired_width(f32::INFINITY));
+        if response.changed() {
+            e.set(key, &val, author);
+        }
+        // egui's built-in undo stores text copies. Secret edits use the app draft history instead.
+        if secret && let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id) {
+            state.clear_undoer();
+            TextEdit::store_state(ui.ctx(), response.id, state);
+        }
+    }
+    fn palette(ui: &mut Ui, e: &mut Entry, author: &str) {
+        ui.label("Cor");
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Herdar").clicked() {
+                e.set("color", "", author);
+            }
+            for hex in [
+                "#F07869", "#EDA66D", "#4EC6AD", "#49BFE5", "#689DFC", "#B795F1", "#C891B5",
+            ] {
+                if ui
+                    .add_sized(
+                        [21., 21.],
+                        egui::Button::new("").fill(theme::color(hex, Color32::GRAY)),
+                    )
+                    .on_hover_text(hex)
+                    .clicked()
+                {
+                    e.set("color", hex, author);
+                }
+            }
+        });
+        let mut color = [0.40, 0.62, 0.95];
+        let c = theme::color(e.get("color"), Color32::LIGHT_BLUE);
+        if !e.get("color").is_empty() {
+            color = [
+                f32::from(c.r()) / 255.,
+                f32::from(c.g()) / 255.,
+                f32::from(c.b()) / 255.,
+            ];
+        }
+        ui.horizontal(|ui| {
+            if ui.color_edit_button_rgb(&mut color).changed() {
+                e.set(
+                    "color",
+                    &format!(
+                        "#{:02X}{:02X}{:02X}",
+                        (color[0] * 255.) as u8,
+                        (color[1] * 255.) as u8,
+                        (color[2] * 255.) as u8
+                    ),
+                    author,
+                );
+            }
+            let mut hex = e.get("color").to_owned();
+            if ui
+                .add(
+                    TextEdit::singleline(&mut hex)
+                        .hint_text("#RRGGBB")
+                        .desired_width(96.),
+                )
+                .changed()
+            {
+                e.set("color", &hex, author);
+            }
+        });
+    }
+    fn edit(&mut self, ui: &mut Ui, id: Uuid) {
+        let mut act = 0;
+        let d = self.draft.as_mut().unwrap();
+        ui.strong("Editar ficha");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!d.undo.is_empty(), egui::Button::new("↶ Desfazer"))
+                .clicked()
+            {
+                d.undo();
+            }
+            if ui
+                .add_enabled(!d.redo.is_empty(), egui::Button::new("↷ Refazer"))
+                .clicked()
+            {
+                d.redo();
+            }
+            if ui.button("Cancelar").clicked() {
+                act = 1;
+            }
+            if ui.button("Salvar").clicked() {
+                act = 2;
+            }
+        });
+        let (undo, redo) = ui.input(|i| {
+            (
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                i.modifiers.command
+                    && (i.key_pressed(egui::Key::Y)
+                        || i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+            )
+        });
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if undo {
+                d.undo();
+            }
+            if redo {
+                d.redo();
+            }
+        }
+        let before = d.items.clone();
+        let e = d.items.get_mut(&id).unwrap();
+        for (k, label) in [
+            ("name", "Nome"),
+            ("ip", "IP"),
+            ("url", "Painel"),
+            ("model", "Modelo"),
+            ("notes", "Procedimentos"),
+        ] {
+            Self::efield(ui, e, k, label, &self.author, false);
+        }
+        Self::palette(ui, e, &self.author);
+        if ui.small_button("Remover equipamento").clicked() {
+            self.delete = Some(id);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Login").clicked() {
+                let e = Entry::new("login", "Novo login", Some(id), &self.author);
+                d.items.insert(e.id, e);
+            }
+            if ui.small_button("+ Campo").clicked() {
+                let e = Entry::new("field", "Novo campo", Some(id), &self.author);
+                d.items.insert(e.id, e);
+            }
+        });
+        for (key, e) in d
+            .items
+            .iter_mut()
+            .filter(|(k, e)| **k != id && !e.deleted())
+        {
+            ui.group(|ui| {
+                Self::efield(ui, e, "name", "Nome", &self.author, false);
+                if e.get("kind") == "login" {
+                    Self::efield(ui, e, "username", "Usuário", &self.author, false);
+                    Self::efield(ui, e, "password", "Senha", &self.author, true);
+                } else {
+                    Self::efield(ui, e, "value", "Valor", &self.author, false);
+                }
+                if ui.small_button("Remover").clicked() {
+                    self.delete = Some(*key);
+                }
+            });
+        }
+        d.commit(before);
+        if act == 1 {
+            let fresh = !self.vault.as_ref().unwrap().entries.contains_key(&id);
+            self.draft = None;
+            if fresh {
+                self.item = None;
+            }
+        }
+        if act == 2 {
+            self.save_draft();
+        }
+    }
+    fn administration(&mut self, ui: &mut Ui) {
+        ui.heading("Administração");
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (Admin::Clients, "Clientes"),
+                (Admin::Types, "Tipos de cliente"),
+                (Admin::Users, "Usuários"),
+                (Admin::Groups, "Grupos e permissões"),
+                (Admin::Integration, "Integração"),
+            ] {
+                if ui
+                    .selectable_label(
+                        self.admin.as_ref().is_some_and(|a| {
+                            std::mem::discriminant(a) == std::mem::discriminant(&tab)
+                        }),
+                        label,
+                    )
+                    .clicked()
+                {
+                    self.admin = Some(tab);
+                }
+            }
+        });
+        ui.separator();
+        ScrollArea::vertical().show(ui,|ui|match self.admin {
+            Some(Admin::Clients)|Some(Admin::Types)=>{
+                let kind=if matches!(self.admin,Some(Admin::Clients)){"client"}else{"type"};
+                if ui.button(if kind=="client"{"+ Cliente"}else{"+ Tipo"}).clicked(){
+                    self.new_item(kind,None);
+                }
+                if kind=="client" && self.store.is_some() && crate::sgc::staging().is_some_and(|p|p.join("sgc-inventario.cms").is_file())
+                    && ui.button("Importar inventário do SGC").clicked(){
+                    let mut next = self.vault.as_ref().unwrap().clone();
+                    match crate::sgc::load(&mut next) {
+                        Ok([0,0,0]) => self.notice = "Inventário já importado. Nenhuma ficha foi sobrescrita.".into(),
+                        Ok([c,f,s]) => match self.save_vault(next) {
+                            Ok(()) => self.notice = format!("Importados: {c} clientes, {f} firewalls e {s} servidores."),
+                            Err(e) => self.error(e),
+                        },
+                        Err(e) => self.error(e),
+                    }
+                }
+                for (id,n,c,_) in self.rows(kind,None){
+                    if ui.button(RichText::new(n).color(theme::color(&c,Color32::LIGHT_BLUE))).clicked(){self.create=self.vault.as_ref().and_then(|v|v.entries.get(&id)).cloned();}
+                }
+            }
+            Some(Admin::Integration)=>self.integration_ui(ui),
+            Some(Admin::Users)=>{
+                ui.strong("Perfil local");
+                ui.label("Nome usado nas edições e na ordem personalizada. Não é uma conta autenticada.");
+                ui.add(TextEdit::singleline(&mut self.author).desired_width(270.));
+            }
+            Some(Admin::Groups)=>{
+                ui.strong("Planejado");
+                ui.label("Esta versão tem um único responsável pelo cofre. Não compartilhe o arquivo ou a senha mestra para tentar limitar o acesso aos clientes.");
+                ui.label("Grupos e permissões reais exigem chaves e controles separados e ainda não estão ativos.");
+            }
+            _=>{}
+        });
+    }
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut f) = self.file.take() {
+            let mut submit = false;
+            let mut cancel = false;
+            egui::Window::new(match f.mode {
+                Mode::Open => "Abrir cofre",
+                Mode::New => "Criar cofre",
+                Mode::Export => "Exportar cópia criptografada",
+                Mode::Merge => "Sincronizar com arquivo",
+            })
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(f.path.display().to_string());
+                ui.label("Senha do arquivo");
+                secret_edit(ui, &mut f.password);
+                if matches!(f.mode, Mode::New | Mode::Export) {
+                    ui.label("Repita a senha (mínimo 12 caracteres)");
+                    secret_edit(ui, &mut f.confirm);
+                }
+                ui.horizontal(|ui| {
+                    submit = ui.button("Continuar").clicked();
+                    cancel = ui.button("Cancelar").clicked();
+                });
+            });
+            if submit {
+                let res = (|| -> anyhow::Result<()> {
+                    match f.mode {
+                        Mode::New | Mode::Export => {
+                            anyhow::ensure!(
+                                f.password.as_str() == f.confirm.as_str(),
+                                "As senhas não coincidem."
+                            );
+                            let v = if f.mode == Mode::New {
+                                Vault::default()
+                            } else {
+                                self.vault.as_ref().unwrap().clone()
+                            };
+                            let s = Store::create(&f.path, &f.password, &v)?;
+                            if f.mode == Mode::New {
+                                self.set_vault(v, Some(s), false);
+                            } else {
+                                self.notice = "Backup criptografado exportado.".into();
+                            }
+                        }
+                        Mode::Open => {
+                            let (s, v) = Store::open(&f.path, &f.password)?;
+                            self.set_vault(v, Some(s), false);
+                        }
+                        Mode::Merge => {
+                            let incoming = Store::preview(&f.path, &f.password)?;
+                            let p = merge::compare(self.vault.as_ref().unwrap(), &incoming)?;
+                            let choices = vec![None; p.conflicts.len()];
+                            self.notice = format!(
+                                "Arquivo selecionado: última alteração em {}. Revise antes de aplicar.",
+                                incoming
+                                    .modified
+                                    .with_timezone(&Local)
+                                    .format("%d/%m/%Y %H:%M")
+                            );
+                            self.review = Some(Review {
+                                plan: Some(p),
+                                choices,
+                                show: true,
+                            });
+                        }
+                    };
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    self.error(e);
+                    self.file = Some(f);
+                }
+            } else if !cancel {
+                self.file = Some(f);
+            }
+        }
+        if let Some(mut review) = self.review.take() {
+            let mut apply = false;
+            let Some(p) = review.plan.as_ref() else {
+                return;
+            };
+            egui::Window::new("Revisão da sincronização").open(&mut review.show).default_width(510.).show(ctx,|ui|{
+                ui.label(format!("{} alteração(ões) combinável(is) • {} conflito(s)",p.accepted,p.conflicts.len()));
+                if ui.button("Usar as mais recentes").clicked(){
+                    for (i,c) in p.conflicts.iter().enumerate(){if !c.manual{review.choices[i]=Some(c.newer_incoming());}}
+                }
+                ScrollArea::vertical().max_height(390.).show(ui,|ui|{
+                    for (i,c) in p.conflicts.iter().enumerate(){
+                        ui.group(|ui|{
+                            let title=p.result.entries.get(&c.id).map(|e|e.get("name")).unwrap_or("Item");
+                            ui.strong(format!("{title} · {}",c.key));
+                            ui.horizontal_wrapped(|ui|{
+                                for (take,label,f) in [(false,"Atual",&c.local),(true,"Outro arquivo",&c.incoming)]{
+                                    ui.vertical(|ui|{
+                                        let text=if !c.manual && take==c.newer_incoming(){format!("{label} · Mais recente")}else{label.to_owned()};
+                                        ui.selectable_value(&mut review.choices[i],Some(take),text);
+                                        ui.label(field_text(&c.key,f));
+                                        ui.weak(format!("{} · {}",f.changed.with_timezone(&Local).format("%d/%m %H:%M:%S"),f.author));
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.weak("O outro arquivo não é alterado. Exporte o resultado para atualizar a outra instalação.");
+                apply=ui.add_enabled(review.choices.iter().all(Option::is_some),egui::Button::new("Aplicar ao cofre atual")).clicked();
+            });
+            if apply {
+                let res = review
+                    .plan
+                    .take()
+                    .unwrap()
+                    .resolve(&review.choices, &self.author)
+                    .and_then(|v| {
+                        if let Some(store) = &mut self.store {
+                            store.rollback_copy(self.vault.as_ref().unwrap().revision)?;
+                        }
+                        self.save_vault(v)
+                    });
+                match res {
+                    Ok(()) => {
+                        self.notice = "Sincronização aplicada.".into();
+                        self.client = None;
+                        self.category = None;
+                        self.item = None;
+                    }
+                    Err(e) => self.error(e),
+                }
+            } else if review.show {
+                self.review = Some(review);
+            }
+        }
+        if let Some(id) = self.delete {
+            egui::Window::new("Confirmar remoção")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("A remoção só vale depois de salvar a ficha.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Voltar").clicked() {
+                            self.delete = None;
+                        }
+                        if ui.button("Remover no rascunho").clicked() {
+                            if let Some(d) = &mut self.draft {
+                                let before = d.items.clone();
+                                if let Some(e) = d.items.get_mut(&id) {
+                                    e.set("deleted", "1", &self.author);
+                                }
+                                d.commit(before);
+                            }
+                            self.delete = None;
+                        }
+                    });
+                });
+        }
+        if self.pending_lock {
+            egui::Window::new("Alterações não salvas")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Descartar alterações e bloquear?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Voltar").clicked() {
+                            self.pending_lock = false;
+                        }
+                        if ui.button("Descartar e bloquear").clicked() {
+                            self.lock();
+                        }
+                    });
+                });
+        }
+        if let Some(mut e) = self.create.take() {
+            let mut name = e.get("name").to_owned();
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("Editar cadastro")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Nome");
+                    ui.text_edit_singleline(&mut name);
+                    Self::palette(ui, &mut e, &self.author);
+                    if e.get("kind") == "client" {
+                        let options = self.rows("type", None);
+                        let selected = options
+                            .iter()
+                            .find(|t| t.0.to_string() == e.get("type"))
+                            .map(|t| t.1.as_str())
+                            .unwrap_or("Sem tipo");
+                        egui::ComboBox::from_id_salt("tipo")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(e.get("type").is_empty(), "Sem tipo")
+                                    .clicked()
+                                {
+                                    e.set("type", "", &self.author);
+                                }
+                                for (i, n, _, _) in options {
+                                    let i = i.to_string();
+                                    if ui.selectable_label(e.get("type") == i, n).clicked() {
+                                        e.set("type", &i, &self.author);
+                                    }
+                                }
+                            });
+                    }
+                    ui.horizontal(|ui| {
+                        cancel = ui.button("Cancelar").clicked();
+                        save = ui
+                            .add_enabled(!name.trim().is_empty(), egui::Button::new("Salvar"))
+                            .clicked();
+                    });
+                });
+            e.set("name", name.trim(), &self.author);
+            if save {
+                let id = e.id;
+                let kind = e.get("kind").to_owned();
+                let mut v = self.vault.as_ref().unwrap().clone();
+                v.insert(e.clone());
+                match self.save_vault(v) {
+                    Ok(()) => {
+                        if self.admin.is_none() {
+                            self.navigate(&kind, id);
+                        }
+                    }
+                    Err(err) => {
+                        self.error(err);
+                        self.create = Some(e);
+                    }
+                }
+            } else if !cancel {
+                self.create = Some(e);
+            }
+        }
+    }
+}
+fn field_text(key: &str, f: &Field) -> String {
+    match key {
+        "password" => "••••••••".into(),
+        "deleted" => {
+            if f.value == "1" {
+                "Removido".into()
+            } else {
+                "Mantido".into()
+            }
+        }
+        _ => f.value.clone(),
+    }
+}
+
+fn secret_edit(ui: &mut Ui, value: &mut String) {
+    let r = ui.add(TextEdit::singleline(value).password(true));
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), r.id) {
+        state.clear_undoer();
+        TextEdit::store_state(ui.ctx(), r.id, state);
+    }
+}
