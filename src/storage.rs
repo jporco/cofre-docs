@@ -249,15 +249,21 @@ impl Store {
     pub fn import_local(
         source: &Path,
         destination: &Path,
-        password: &str,
+        file_password: &str,
+        master_password: &str,
     ) -> Result<(Self, Vault)> {
         ensure!(
             !local_exists(destination)?,
             "Já existe um cofre local. Desbloqueie e use Arquivo → Importar e sincronizar."
         );
-        let vault = Self::preview(source, password)?;
+        validate_new_password(master_password)?;
+        ensure!(
+            file_password != master_password,
+            "Escolha uma senha mestra diferente da senha do arquivo."
+        );
+        let vault = Self::preview(source, file_password)?;
         prepare_local(destination)?;
-        let store = Self::write_new(destination, password, &vault)?;
+        let store = Self::write_new(destination, master_password, &vault)?;
         Ok((store, vault))
     }
     pub fn rollback_copy(&mut self, expected: uuid::Uuid) -> Result<PathBuf> {
@@ -392,22 +398,30 @@ mod tests {
         let source = dir.path().join("backup.cofre");
         let local = dir.path().join("app/privado/vault.cofre");
         let password = "senha fictícia de teste";
+        let master = "senha local fictícia de teste";
         let v = Vault::sample();
         Store::create(&source, password, &v)?;
         let before = fs::read(&source)?;
-        assert!(Store::import_local(&source, &local, "senha errada").is_err());
+        assert!(Store::import_local(&source, &local, "senha errada", master).is_err());
         assert!(!local_exists(&local)?);
-        let (_, imported) = Store::import_local(&source, &local, password)?;
+        assert!(Store::import_local(&source, &local, password, password).is_err());
+        assert!(Store::import_local(&source, &local, password, "1234").is_err());
+        assert!(!local_exists(&local)?);
+        let (_, imported) = Store::import_local(&source, &local, password, master)?;
         assert_eq!(imported.revision, v.revision);
         assert_eq!(
             fs::metadata(local.parent().unwrap())?.permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(fs::metadata(&local)?.permissions().mode() & 0o777, 0o600);
-        assert!(Store::import_local(&source, &local, password).is_err());
+        assert!(Store::import_local(&source, &local, password, master).is_err());
         assert_eq!(fs::read(&source)?, before);
+        assert!(Store::preview(&source, master).is_err());
+        assert!(Store::preview(&local, password).is_err());
         fs::remove_file(&source)?;
-        assert_eq!(Store::open(&local, password)?.1.id, v.id);
+        assert_eq!(Store::open(&local, master)?.1.id, v.id);
+        let code = enable_recovery(&local, master)?;
+        assert_eq!(recover(&local, &code)?.as_str(), master);
         Ok(())
     }
     #[test]

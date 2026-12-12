@@ -873,19 +873,32 @@ impl Cofre {
                     Mode::New | Mode::Open | Mode::RecoverySetup => "Senha mestra",
                     Mode::Recover => "Código de recuperação",
                     Mode::ChangePassword => "Senha atual",
-                    _ => "Senha do arquivo",
+                    Mode::Import | Mode::Merge => "Senha de exportação do arquivo",
+                    Mode::Export => "Senha para proteger a exportação",
                 });
                 secret_edit(ui, &mut f.password);
-                if f.mode == Mode::ChangePassword {
+                if matches!(f.mode, Mode::Import | Mode::ChangePassword) {
+                    ui.add_space(7.);
                     ui.label("Nova senha mestra");
                     secret_edit(ui, &mut f.new_password);
-                    ui.label("A troca invalida o código antigo. Guarde o novo código.");
+                    if f.mode == Mode::Import {
+                        ui.weak("Só esta senha vai desbloquear o teu cofre local.");
+                    } else {
+                        ui.label("A troca invalida o código antigo. Guarde o novo código.");
+                    }
                 }
-                if matches!(f.mode, Mode::New | Mode::Export | Mode::ChangePassword) {
+                if matches!(
+                    f.mode,
+                    Mode::New | Mode::Export | Mode::Import | Mode::ChangePassword
+                ) {
                     ui.label(
                         "Mínimo de 4 caracteres, sem sequências. Prefira uma senha mais longa.",
                     );
-                    ui.label("Repita a senha");
+                    ui.label(if matches!(f.mode, Mode::Import | Mode::ChangePassword) {
+                        "Repita a nova senha mestra"
+                    } else {
+                        "Repita a senha"
+                    });
                     secret_edit(ui, &mut f.confirm);
                 }
                 if matches!(f.mode, Mode::New | Mode::Import) {
@@ -941,8 +954,13 @@ impl Cofre {
                             }
                         }
                         Mode::Import => {
+                            anyhow::ensure!(
+                                f.new_password.as_str() == f.confirm.as_str(),
+                                "As senhas mestras não coincidem."
+                            );
                             let path = crate::storage::local_path()?;
-                            let (store, v) = Store::import_local(&f.path, &path, &f.password)?;
+                            let (store, v) =
+                                Store::import_local(&f.path, &path, &f.password, &f.new_password)?;
                             self.set_vault(v, Some(store), false);
                             self.notice =
                                 "Cópia importada. O arquivo original não foi alterado.".into();
@@ -1016,17 +1034,20 @@ impl Cofre {
                     self.error(e);
                     self.file = Some(f);
                 } else {
+                    let local_password = if f.mode == Mode::Import {
+                        f.new_password.as_str()
+                    } else {
+                        recovered
+                            .as_deref()
+                            .map_or(f.password.as_str(), String::as_str)
+                    };
                     if f.remember
                         && matches!(
                             f.mode,
                             Mode::Open | Mode::New | Mode::Import | Mode::Recover
                         )
                     {
-                        self.notice = match crate::keyring::save(
-                            recovered
-                                .as_deref()
-                                .map_or(f.password.as_str(), String::as_str),
-                        ) {
+                        self.notice = match crate::keyring::save(local_password) {
                             Ok(()) => "Senha guardada no chaveiro deste PC.".into(),
                             Err(_) => "Cofre aberto, mas o chaveiro não guardou a senha.".into(),
                         };
@@ -1035,7 +1056,7 @@ impl Cofre {
                         && matches!(f.mode, Mode::New | Mode::Import)
                         && let Ok(path) = crate::storage::local_path()
                     {
-                        match crate::storage::enable_recovery(&path, &f.password) {
+                        match crate::storage::enable_recovery(&path, local_password) {
                             Ok(code) => self.recovery_code = Some(code),
                             Err(_) => {
                                 self.notice =
