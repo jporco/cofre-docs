@@ -407,10 +407,12 @@ impl Cofre {
                     ui.close();
                     self.add_detail("login");
                 }
-                if ui.button("Adicionar campo personalizado…").clicked() {
-                    ui.close();
-                    self.add_detail("field");
-                }
+                ui.menu_button("Adicionar campo", |ui| {
+                    if let Some((format, title)) = Self::field_choices(ui) {
+                        ui.close();
+                        self.add_typed_detail("field", format, title);
+                    }
+                });
             });
         }
         if let Some(id) = self.item.filter(|_| self.draft.is_some()) {
@@ -630,6 +632,123 @@ impl Cofre {
         });
         theme::paint(ui, value, query);
     }
+    fn field_choices(ui: &mut Ui) -> Option<(&'static str, &'static str)> {
+        for (kind, label) in [
+            ("text", "Campo vazio"),
+            ("ip", "IP"),
+            ("password", "Senha"),
+            ("name", "Nome"),
+            ("model", "Modelo"),
+            ("version", "Versão"),
+            ("url", "Link"),
+            ("note", "Texto longo"),
+        ] {
+            if ui.button(label).clicked() {
+                return Some((
+                    kind,
+                    if label == "Campo vazio" {
+                        "Novo campo"
+                    } else {
+                        label
+                    },
+                ));
+            }
+        }
+        None
+    }
+    fn field_frame(i: usize, format: &str) -> egui::Frame {
+        let fill = match format {
+            "password" => Color32::from_rgb(34, 29, 42),
+            "ip" => Color32::from_rgb(25, 37, 40),
+            _ if i.is_multiple_of(2) => Color32::from_rgb(28, 33, 43),
+            _ => Color32::from_rgb(31, 36, 46),
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(7, 3))
+    }
+    fn compact_field(
+        ui: &mut Ui,
+        e: &mut Entry,
+        key: &str,
+        hint: &str,
+        author: &str,
+        secret: bool,
+        multiline: bool,
+    ) -> egui::Response {
+        let mut value = Zeroizing::new(e.get(key).to_owned());
+        let mut paste = false;
+        let r = ui
+            .horizontal(|ui| {
+                paste = Self::icon_button(ui, "paste", &format!("Colar {hint}"), true).clicked();
+                let ed = if multiline {
+                    TextEdit::multiline(&mut *value).desired_rows(1).return_key(
+                        egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter),
+                    )
+                } else {
+                    TextEdit::singleline(&mut *value).password(secret)
+                };
+                ui.add(
+                    ed.hint_text(hint)
+                        .desired_width(ui.available_width().max(60.)),
+                )
+            })
+            .inner;
+        let pasted = if paste
+            && let Ok(mut clip) = arboard::Clipboard::new()
+            && let Ok(text) = clip.get_text()
+        {
+            value = Zeroizing::new(text);
+            if !multiline {
+                value = Zeroizing::new(value.replace(['\r', '\n'], " "));
+            }
+            true
+        } else {
+            false
+        };
+        if pasted || r.changed() {
+            e.set(key, &value, author);
+        }
+        if secret && let Some(mut s) = TextEdit::load_state(ui.ctx(), r.id) {
+            s.clear_undoer();
+            TextEdit::store_state(ui.ctx(), r.id, s);
+        }
+        r
+    }
+    fn readonly_password(&mut self, ui: &mut Ui, e: &Entry, title: &str) {
+        ui.horizontal_wrapped(|ui| {
+            let shown = self.shown == Some(e.id);
+            let enabled = !e.get("password").is_empty();
+            if Self::icon_button(
+                ui,
+                if shown { "hide" } else { "eye" },
+                if shown {
+                    "Ocultar senha"
+                } else {
+                    "Mostrar senha"
+                },
+                enabled,
+            )
+            .clicked()
+            {
+                self.shown = if shown { None } else { Some(e.id) };
+                self.dismiss_at = self.shown.map(|_| Instant::now());
+            }
+            if Self::icon_button(ui, "copy", "Copiar senha", enabled).clicked() {
+                self.copy_secret(e.get("password"));
+            }
+            ui.label(title);
+        });
+        ui.add(
+            egui::Label::new(if self.shown == Some(e.id) {
+                e.get("password")
+            } else {
+                "••••••••"
+            })
+            .wrap(),
+        );
+    }
     fn details(&mut self, ui: &mut Ui) {
         let v = self.vault.as_ref().unwrap();
         if let Some(id) = self.item {
@@ -637,12 +756,13 @@ impl Cofre {
                 ui.weak("Selecione um item.");
                 return;
             };
-            let children: Vec<_> = v
+            let mut children: Vec<_> = v
                 .entries
                 .values()
                 .filter(|e| e.parent() == Some(id) && !e.deleted())
                 .cloned()
                 .collect();
+            children.sort_by_key(|e| (e.get("field_order").parse::<u32>().unwrap_or(0), e.id));
             ui.add(egui::Label::new(RichText::new(e.get("name")).heading()).wrap());
             if self.jump {
                 ui.scroll_to_cursor(Some(Align::Min));
@@ -678,9 +798,21 @@ impl Cofre {
             // No URL handler is launched by this offline build; addresses can be copied explicitly.
             ui.separator();
             ui.strong("Acessos");
-            for child in children {
+            for (i, child) in children.into_iter().enumerate() {
                 if child.get("kind") == "field" {
-                    Self::detail_line(ui, child.get("name"), child.get("value"), &self.query);
+                    Self::field_frame(i, child.get("field_format")).show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 2.).max(0.));
+                        if child.get("field_format") == "password" {
+                            self.readonly_password(ui, &child, child.get("name"));
+                        } else {
+                            Self::detail_line(
+                                ui,
+                                child.get("name"),
+                                child.get("value"),
+                                &self.query,
+                            );
+                        }
+                    });
                     continue;
                 }
                 if child.get("kind") != "login" {
@@ -916,112 +1048,149 @@ impl Cofre {
             .max_height((ui.clip_rect().bottom() - ui.cursor().top()).max(40.))
             .show(ui, |ui| {
                 let e = d.items.get_mut(&id).unwrap();
-                ui.strong("Dados do item");
-                let mut equipment = e.get("presentation") != "document";
-                egui::ComboBox::from_id_salt("formato-item")
-                    .selected_text(if equipment {
-                        "Equipamento"
-                    } else {
-                        "Nota ou documento"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut equipment, true, "Equipamento");
-                        ui.selectable_value(&mut equipment, false, "Nota ou documento");
-                    });
-                e.set(
-                    "presentation",
-                    if equipment { "" } else { "document" },
-                    &self.author,
-                );
-                Self::efield(ui, e, "name", "Nome", &self.author, false);
-                if equipment {
-                    for (k, label) in [("ip", "IP"), ("url", "Painel"), ("model", "Modelo")] {
-                        Self::efield(ui, e, k, label, &self.author, false);
-                    }
-                }
-                Self::efield(
-                    ui,
-                    e,
-                    "notes",
-                    if equipment { "Procedimentos" } else { "Texto" },
-                    &self.author,
-                    false,
-                );
-                Self::palette(ui, e, &self.author);
-                if ui.small_button("Remover item").clicked() {
-                    self.delete = Some(id);
-                }
-                for (kind, title, plus, hint) in [
-                    ("login", "Logins", "+ Login", "Nenhum login cadastrado."),
-                    (
-                        "field",
-                        "Campos personalizados",
-                        "+ Campo",
-                        "Nenhum campo personalizado.",
-                    ),
-                ] {
-                    ui.add_space(8.);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.strong(title);
-                        if ui.small_button(plus).clicked() {
-                            let e = Entry::new(
-                                kind,
-                                if kind == "login" {
-                                    "Novo login"
-                                } else {
-                                    "Novo campo"
-                                },
-                                Some(id),
-                                &self.author,
-                            );
-                            self.focus_new_field = Some(e.id);
-                            d.items.insert(e.id, e);
-                        }
-                    });
-                    let mut empty = true;
-                    for (key, e) in d
-                        .items
-                        .iter_mut()
-                        .filter(|(k, e)| **k != id && !e.deleted() && e.get("kind") == kind)
+                Self::field_frame(0, "name").show(ui, |ui| {
+                    ui.label("Nome do item");
+                    Self::compact_field(ui, e, "name", "Nome", &self.author, false, false);
+                });
+                for (i, (key, label)) in [
+                    ("ip", "IP"),
+                    ("url", "Link"),
+                    ("model", "Modelo"),
+                    ("notes", "Texto / Procedimentos"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if !e.get(key).is_empty()
+                        || ui.data(|data| {
+                            data.get_temp::<bool>(ui.scope_id().with((id, key)))
+                                .unwrap_or(false)
+                        })
                     {
-                        empty = false;
-                        ui.push_id(*key, |ui| {
-                            ui.group(|ui| {
-                                let name = Self::efield(ui, e, "name", "Nome", &self.author, false);
-                                if self.focus_new_field == Some(*key) {
-                                    self.focus_new_field = None;
-                                    name.request_focus();
-                                    name.scroll_to_me(Some(Align::Center));
-                                    if let Some(mut state) = TextEdit::load_state(ui.ctx(), name.id)
-                                    {
-                                        state.cursor.set_char_range(Some(
-                                            egui::text::CCursorRange::two(
-                                                egui::text::CCursor::new(0),
-                                                egui::text::CCursor::new(
-                                                    e.get("name").chars().count(),
-                                                ),
-                                            ),
-                                        ));
-                                        TextEdit::store_state(ui.ctx(), name.id, state);
-                                    }
-                                }
-                                if kind == "login" {
-                                    Self::efield(ui, e, "username", "Usuário", &self.author, false);
-                                    Self::efield(ui, e, "password", "Senha", &self.author, true);
-                                } else {
-                                    Self::efield(ui, e, "value", "Valor", &self.author, false);
-                                }
-                                if ui.small_button("Remover").clicked() {
-                                    self.delete = Some(*key);
-                                }
-                            });
+                        ui.data_mut(|data| data.insert_temp(ui.scope_id().with((id, key)), true));
+                        Self::field_frame(i + 1, key).show(ui, |ui| {
+                            ui.small(label);
+                            Self::compact_field(
+                                ui,
+                                e,
+                                key,
+                                label,
+                                &self.author,
+                                false,
+                                key == "notes",
+                            );
                         });
                     }
-                    if empty {
-                        ui.weak(hint);
-                    }
                 }
+                let item = e.clone();
+                let mut fields: Vec<_> = d
+                    .items
+                    .iter_mut()
+                    .filter(|(k, f)| **k != id && !f.deleted())
+                    .collect();
+                fields
+                    .sort_by_key(|(k, e)| (e.get("field_order").parse::<u32>().unwrap_or(0), **k));
+                for (i, (key, e)) in fields.into_iter().enumerate() {
+                    let format = e.get("field_format").to_owned();
+                    let is_login = e.get("kind") == "login";
+                    let is_password = format == "password";
+                    ui.push_id(*key, |ui| {
+                        let row = Self::field_frame(i, &format).show(ui, |ui| {
+                            let mut name = e.get("name").to_owned();
+                            let mut label = |ui: &mut Ui, e: &mut Entry, width: f32| {
+                                if ui
+                                    .add(
+                                        TextEdit::singleline(&mut name)
+                                            .hint_text("Rótulo")
+                                            .desired_width(width),
+                                    )
+                                    .changed()
+                                {
+                                    e.set("name", &name, &self.author);
+                                }
+                            };
+                            let value = if is_login {
+                                label(ui, e, 140.);
+                                Self::compact_field(
+                                    ui,
+                                    e,
+                                    "username",
+                                    "Usuário",
+                                    &self.author,
+                                    false,
+                                    false,
+                                );
+                                Self::compact_field(
+                                    ui,
+                                    e,
+                                    "password",
+                                    "Senha",
+                                    &self.author,
+                                    true,
+                                    false,
+                                )
+                            } else {
+                                let key = if is_password { "password" } else { "value" };
+                                let hint = if is_password { "Senha" } else { "Valor" };
+                                if ui.available_width() >= 290. {
+                                    ui.horizontal(|ui| {
+                                        label(ui, e, 112.);
+                                        Self::compact_field(
+                                            ui,
+                                            e,
+                                            key,
+                                            hint,
+                                            &self.author,
+                                            is_password,
+                                            format == "note",
+                                        )
+                                    })
+                                    .inner
+                                } else {
+                                    label(ui, e, 100.);
+                                    Self::compact_field(
+                                        ui,
+                                        e,
+                                        key,
+                                        hint,
+                                        &self.author,
+                                        is_password,
+                                        format == "note",
+                                    )
+                                }
+                            };
+                            if self.focus_new_field == Some(*key) {
+                                self.focus_new_field = None;
+                                value.request_focus();
+                                value.scroll_to_me(Some(Align::Center));
+                            }
+                            if format == "ip"
+                                && !e.get("value").is_empty()
+                                && e.get("value").trim().parse::<std::net::IpAddr>().is_err()
+                            {
+                                ui.weak(
+                                    "Confira o IP. O valor vai ser guardado como foi digitado.",
+                                );
+                            }
+                        });
+                        row.response.context_menu(|ui| {
+                            if ui.button("Remover campo…").clicked() {
+                                ui.close();
+                                self.delete = Some(*key);
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.);
+                ui.weak("Clique com o botão direito no espaço vazio para adicionar um campo.");
+                ui.menu_button("Mais opções", |ui| {
+                    let e = d.items.get_mut(&item.id).unwrap();
+                    Self::palette(ui, e, &self.author);
+                    if ui.small_button("Remover item…").clicked() {
+                        self.delete = Some(id);
+                        ui.close();
+                    }
+                });
             });
         d.commit(before);
         if act == 1 {

@@ -340,6 +340,17 @@ impl Cofre {
         self.draft = Some(Draft::new(m));
     }
     fn add_detail(&mut self, kind: &str) {
+        self.add_typed_detail(
+            kind,
+            "",
+            if kind == "login" {
+                "Novo login"
+            } else {
+                "Novo campo"
+            },
+        );
+    }
+    fn add_typed_detail(&mut self, kind: &str, format: &str, title: &str) {
         let Some(parent) = self.item else {
             return;
         };
@@ -353,12 +364,16 @@ impl Cofre {
             return;
         }
         let before = draft.items.clone();
-        let title = if kind == "login" {
-            "Novo login"
-        } else {
-            "Novo campo"
-        };
-        let entry = Entry::new(kind, title, Some(parent), &self.author);
+        let mut entry = Entry::new(kind, title, Some(parent), &self.author);
+        entry.set("field_format", format, &self.author);
+        let next = draft
+            .items
+            .values()
+            .filter_map(|e| e.get("field_order").parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        entry.set("field_order", &next.to_string(), &self.author);
         self.focus_new_field = Some(entry.id);
         draft.items.insert(entry.id, entry);
         draft.commit(before);
