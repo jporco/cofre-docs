@@ -81,30 +81,18 @@ impl Cofre {
             || self.delete.is_some()
             || self.create.is_some()
             || self.leave.is_some();
-        let (enter, esc) =
-            if modal || inline.is_some() || self.draft.is_some() || self.admin.is_some() {
-                ctx.input_mut(|i| {
-                    (
-                        i.modifiers.is_none()
-                            && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                    )
-                })
-            } else {
-                (false, false)
-            };
-        if !modal && inline.is_none() {
-            if esc && self.draft.is_some() {
-                if self.has_unsaved_edit() {
-                    self.leave = Some(Leave::Edit);
-                } else {
-                    self.discard_edit();
-                }
-            } else if enter && self.draft.is_some() {
-                self.save_draft();
-            } else if esc && self.admin.is_some() {
-                self.admin = None;
-            }
+        let (enter, esc) = if modal || inline.is_some() || self.admin.is_some() {
+            ctx.input_mut(|i| {
+                (
+                    i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        } else {
+            (false, false)
+        };
+        if !modal && inline.is_none() && esc && self.admin.is_some() {
+            self.admin = None;
         }
         let dialog_keys = modal;
         let modal = modal || self.leave.is_some() || inline.as_ref().is_some_and(|e| e.ask);
@@ -201,14 +189,19 @@ impl Cofre {
                     ));
             }
             let inline_mode = text_labels::mode(ui.ctx());
-            if ui.add_enabled(self.draft.is_none() && text_labels::active(ui.ctx()).is_none(),
+            if ui.add_enabled(text_labels::active(ui.ctx()).is_none(),
                 egui::Button::new("✎").selected(inline_mode))
                 .on_hover_text("Liga/desliga edição e organização").clicked()
             {
                 text_labels::set_mode(ui.ctx(),!inline_mode);
             }
-            if self.draft.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) && text_labels::active(ui.ctx()).is_none() {
-                self.edit_selected();
+            if self.admin.is_none()
+                && ui.input(|i| i.key_pressed(egui::Key::F2))
+                && text_labels::active(ui.ctx()).is_none()
+                && let Some(id) = self.item.or(self.category).or(self.client)
+                && let Some(e) = self.vault.as_ref().and_then(|v| v.entries.get(&id))
+            {
+                text_labels::start(ui.ctx(), text_labels::Target::Entry(id, "name", "ficha"), e.get("name"));
             }
             if self.admin.is_some() {
                 if text_labels::button(ui, "← Voltar", false).clicked() {
@@ -246,9 +239,8 @@ impl Cofre {
                     self.jump = true;
                 }
             }
-            let editing = self.draft.is_some();
             if ui
-                .add_enabled(!editing, egui::Button::new("⚙"))
+                .add(egui::Button::new("⚙"))
                 .on_hover_text("Administração")
                 .clicked()
             {
@@ -261,6 +253,7 @@ impl Cofre {
             if self.demo {
                 return;
             }
+            let editing = text_labels::active(ui.ctx()).is_some();
             text_labels::menu(ui, "Arquivo", |ui| {
                 if ui
                     .add_enabled(!editing, egui::Button::new("Exportar backup…"))
@@ -291,7 +284,7 @@ impl Cofre {
                 }
                 if text_labels::button(ui, "Bloquear", false).clicked() {
                     ui.close();
-                    if self.draft.as_ref().is_some_and(Draft::dirty) {
+                    if self.has_unsaved_edit() {
                         self.leave = Some(Leave::Lock);
                     } else {
                         self.lock();
@@ -418,13 +411,12 @@ impl Cofre {
         );
         pane.set_clip_rect(pane.clip_rect().intersect(rect));
         let can_add_detail = self.item.is_some_and(|id| {
-            self.draft
+            self.vault
                 .as_ref()
-                .and_then(|d| d.items.get(&id))
-                .or_else(|| self.vault.as_ref().and_then(|v| v.entries.get(&id)))
+                .and_then(|v| v.entries.get(&id))
                 .is_some_and(|e| !e.deleted())
         });
-        if can_add_detail && (organizing || self.draft.is_some()) {
+        if can_add_detail && organizing {
             let response = pane.interact(
                 rect,
                 pane.scope_id().with("adicionar-na-ficha"),
@@ -443,14 +435,10 @@ impl Cofre {
                 });
             });
         }
-        if let Some(id) = self.item.filter(|_| self.draft.is_some()) {
-            self.edit(&mut pane, id);
-        } else {
-            ScrollArea::vertical()
-                .id_salt("ficha")
-                .max_height(h)
-                .show(&mut pane, |ui| self.details(ui));
-        }
+        ScrollArea::vertical()
+            .id_salt("ficha")
+            .max_height(h)
+            .show(&mut pane, |ui| self.details(ui));
     }
     fn list(&mut self, ui: &mut Ui, kind: &str, parent: Option<Uuid>, width: f32) {
         let rows = self.rows(kind, parent);
@@ -558,10 +546,7 @@ impl Cofre {
         }
     }
     fn can_organize(&self, ctx: &egui::Context) -> bool {
-        text_labels::mode(ctx)
-            && text_labels::active(ctx).is_none()
-            && self.draft.is_none()
-            && self.create.is_none()
+        text_labels::mode(ctx) && text_labels::active(ctx).is_none() && self.create.is_none()
     }
     fn drag_handle(ui: &mut Ui, kind: &str, parent: Option<Uuid>, id: Uuid) {
         ui.add(
@@ -593,10 +578,6 @@ impl Cofre {
         r.dnd_release_payload::<DragEntry>().map(|p| (*p).clone())
     }
     fn create_detail(&mut self, kind: &str, format: &str, title: &str) {
-        if self.draft.is_some() {
-            self.add_typed_detail(kind, format, title);
-            return;
-        }
         let Some(parent) = self.item else {
             return;
         };
@@ -616,9 +597,6 @@ impl Cofre {
         self.create = Some(e);
     }
     fn new_item(&mut self, kind: &str, parent: Option<Uuid>) {
-        if self.draft.is_some() {
-            return;
-        }
         if kind == "device" {
             self.new_record(parent, false);
         } else {
@@ -626,7 +604,7 @@ impl Cofre {
         }
     }
     fn new_record(&mut self, parent: Option<Uuid>, equipment: bool) {
-        if self.draft.is_some() || parent.is_none() {
+        if parent.is_none() {
             return;
         }
         let mut e = Entry::new("device", "Novo item", parent, &self.author);
@@ -766,7 +744,7 @@ impl Cofre {
         }
         r
     }
-    fn readonly_password(&mut self, ui: &mut Ui, e: &Entry, title: &str) {
+    fn readonly_password(&mut self, ui: &mut Ui, e: &Entry) {
         ui.horizontal_wrapped(|ui| {
             let shown = self.shown == Some(e.id);
             let enabled = !e.get("password").is_empty();
@@ -788,7 +766,7 @@ impl Cofre {
             if Self::icon_button(ui, "copy", "Copiar senha", enabled).clicked() {
                 self.copy_secret(e.get("password"));
             }
-            ui.label(title);
+            self.inline_entry(ui, e, "name", false, false);
         });
         self.inline_entry(ui, e, "password", false, true);
     }
@@ -860,7 +838,7 @@ impl Cofre {
                         Self::field_frame(i, child.get("field_format")).show(ui, |ui| {
                             ui.set_min_width((ui.available_width() - 2.).max(0.));
                             if child.get("field_format") == "password" {
-                                self.readonly_password(ui, &child, child.get("name"));
+                                self.readonly_password(ui, &child);
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     self.inline_entry(ui, &child, "name", false, false);
@@ -940,25 +918,27 @@ impl Cofre {
             .and_then(|id| v.entries.get(&id))
             .map(|e| e.id)
         {
-            self.inline_entry(ui, &v.entries[&id], "name", true, false);
-            if !v.entries[&id].get("notes").is_empty() {
+            let entry = v.entries[&id].clone();
+            self.inline_entry(ui, &entry, "name", true, false);
+            if !entry.get("notes").is_empty() {
                 text_labels::label(ui, "Notas", "strong");
-                self.inline_entry(ui, &v.entries[&id], "notes", false, false);
+                self.inline_entry(ui, &entry, "notes", false, false);
             }
 
             text_labels::label(ui, "Selecione uma ficha ou use + para adicionar.", "weak");
         } else if let Some(id) = self.client {
-            self.inline_entry(ui, &v.entries[&id], "name", true, false);
+            let cats = self.rows("category", Some(id));
+            let entry = v.entries[&id].clone();
+            self.inline_entry(ui, &entry, "name", true, false);
             text_labels::label(
                 ui,
                 "Inventário cadastrado • não é monitoramento em tempo real",
                 "weak",
             );
-            if !v.entries[&id].get("notes").is_empty() {
+            if !entry.get("notes").is_empty() {
                 text_labels::label(ui, "Notas", "strong");
-                self.inline_entry(ui, &v.entries[&id], "notes", false, false);
+                self.inline_entry(ui, &entry, "notes", false, false);
             }
-            let cats = self.rows("category", Some(id));
             for (c, n, color, _) in cats {
                 let count = self.rows("device", Some(c)).len();
                 let tone = theme::color(&color, Color32::LIGHT_BLUE);
@@ -1020,7 +1000,7 @@ impl Cofre {
         if response.changed() {
             e.set(key, &val, author);
         }
-        // egui's built-in undo stores text copies. Secret edits use the app draft history instead.
+        // egui's built-in undo stores text copies. Clear text history for secret edits.
         if secret && let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id) {
             state.clear_undoer();
             TextEdit::store_state(ui.ctx(), response.id, state);
@@ -1082,213 +1062,6 @@ impl Cofre {
                 e.set("color", &hex, author);
             }
         });
-    }
-    fn edit(&mut self, ui: &mut Ui, id: Uuid) {
-        let mut act = 0;
-        let d = self.draft.as_mut().unwrap();
-        text_labels::label(ui, "Editar ficha", "strong");
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!d.undo.is_empty(), egui::Button::new("↶ Desfazer"))
-                .clicked()
-            {
-                d.undo();
-            }
-            if ui
-                .add_enabled(!d.redo.is_empty(), egui::Button::new("↷ Refazer"))
-                .clicked()
-            {
-                d.redo();
-            }
-            if ui.button("Cancelar").clicked() {
-                act = 1;
-            }
-            if ui.button("Salvar").clicked() {
-                act = 2;
-            }
-        });
-        let (undo, redo) = ui.input(|i| {
-            (
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                i.modifiers.command
-                    && (i.key_pressed(egui::Key::Y)
-                        || i.modifiers.shift && i.key_pressed(egui::Key::Z)),
-            )
-        });
-        if !ui.ctx().egui_wants_keyboard_input() {
-            if undo {
-                d.undo();
-            }
-            if redo {
-                d.redo();
-            }
-        }
-        let before = d.items.clone();
-        ui.separator();
-        ScrollArea::vertical()
-            .id_salt("editor-campos")
-            .max_height((ui.clip_rect().bottom() - ui.cursor().top()).max(40.))
-            .show(ui, |ui| {
-                let e = d.items.get_mut(&id).unwrap();
-                Self::field_frame(0, "name").show(ui, |ui| {
-                    text_labels::label(ui, "Nome do item", "label");
-                    Self::compact_field(ui, e, "name", "Nome", &self.author, false, false);
-                });
-                for (i, (key, label)) in [
-                    ("ip", "IP"),
-                    ("url", "Link"),
-                    ("model", "Modelo"),
-                    ("notes", "Texto / Procedimentos"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if !e.get(key).is_empty()
-                        || ui.data(|data| {
-                            data.get_temp::<bool>(ui.scope_id().with((id, key)))
-                                .unwrap_or(false)
-                        })
-                    {
-                        ui.data_mut(|data| data.insert_temp(ui.scope_id().with((id, key)), true));
-                        Self::field_frame(i + 1, key).show(ui, |ui| {
-                            ui.small(label);
-                            Self::compact_field(
-                                ui,
-                                e,
-                                key,
-                                label,
-                                &self.author,
-                                false,
-                                key == "notes",
-                            );
-                        });
-                    }
-                }
-                let item = e.clone();
-                let mut fields: Vec<_> = d
-                    .items
-                    .iter_mut()
-                    .filter(|(k, f)| **k != id && !f.deleted())
-                    .collect();
-                fields
-                    .sort_by_key(|(k, e)| (e.get("field_order").parse::<u32>().unwrap_or(0), **k));
-                for (i, (key, e)) in fields.into_iter().enumerate() {
-                    let format = e.get("field_format").to_owned();
-                    let is_login = e.get("kind") == "login";
-                    let is_password = format == "password";
-                    ui.push_id(*key, |ui| {
-                        let row = Self::field_frame(i, &format).show(ui, |ui| {
-                            let mut name = e.get("name").to_owned();
-                            let mut label = |ui: &mut Ui, e: &mut Entry, width: f32| {
-                                if ui
-                                    .add(
-                                        TextEdit::singleline(&mut name)
-                                            .hint_text("Rótulo")
-                                            .desired_width(width),
-                                    )
-                                    .changed()
-                                {
-                                    e.set("name", &name, &self.author);
-                                }
-                            };
-                            let value = if is_login {
-                                label(ui, e, 140.);
-                                Self::compact_field(
-                                    ui,
-                                    e,
-                                    "username",
-                                    "Usuário",
-                                    &self.author,
-                                    false,
-                                    false,
-                                );
-                                Self::compact_field(
-                                    ui,
-                                    e,
-                                    "password",
-                                    "Senha",
-                                    &self.author,
-                                    true,
-                                    false,
-                                )
-                            } else {
-                                let key = if is_password { "password" } else { "value" };
-                                let hint = if is_password { "Senha" } else { "Valor" };
-                                if ui.available_width() >= 290. {
-                                    ui.horizontal(|ui| {
-                                        label(ui, e, 112.);
-                                        Self::compact_field(
-                                            ui,
-                                            e,
-                                            key,
-                                            hint,
-                                            &self.author,
-                                            is_password,
-                                            format == "note",
-                                        )
-                                    })
-                                    .inner
-                                } else {
-                                    label(ui, e, 100.);
-                                    Self::compact_field(
-                                        ui,
-                                        e,
-                                        key,
-                                        hint,
-                                        &self.author,
-                                        is_password,
-                                        format == "note",
-                                    )
-                                }
-                            };
-                            if self.focus_new_field == Some(*key) {
-                                self.focus_new_field = None;
-                                value.request_focus();
-                                value.scroll_to_me(Some(Align::Center));
-                            }
-                            if format == "ip"
-                                && !e.get("value").is_empty()
-                                && e.get("value").trim().parse::<std::net::IpAddr>().is_err()
-                            {
-                                ui.weak(
-                                    "Confira o IP. O valor vai ser guardado como foi digitado.",
-                                );
-                            }
-                        });
-                        row.response.context_menu(|ui| {
-                            if text_labels::button(ui, "Remover campo…", false).clicked() {
-                                ui.close();
-                                self.delete = Some(*key);
-                            }
-                        });
-                    });
-                }
-                ui.add_space(4.);
-                text_labels::label(
-                    ui,
-                    "Clique com o botão direito no espaço vazio para adicionar um campo.",
-                    "weak",
-                );
-                text_labels::menu(ui, "Mais opções", |ui| {
-                    let e = d.items.get_mut(&item.id).unwrap();
-                    Self::palette(ui, e, &self.author);
-                    if text_labels::button(ui, "Remover item…", true).clicked() {
-                        self.delete = Some(id);
-                        ui.close();
-                    }
-                });
-            });
-        d.commit(before);
-        if act == 1 {
-            if self.has_unsaved_edit() {
-                self.leave = Some(Leave::Edit);
-            } else {
-                self.discard_edit();
-            }
-        }
-        if act == 2 {
-            self.save_draft();
-        }
     }
     fn administration(&mut self, ui: &mut Ui) {
         text_labels::label(ui, "Administração", "heading");
@@ -1475,7 +1248,14 @@ impl Cofre {
             }
         }
     }
-    fn inline_entry(&self, ui: &mut Ui, e: &Entry, key: &'static str, heading: bool, secret: bool) {
+    fn inline_entry(
+        &mut self,
+        ui: &mut Ui,
+        e: &Entry,
+        key: &'static str,
+        heading: bool,
+        secret: bool,
+    ) {
         let target = text_labels::Target::Entry(e.id, key, "ficha");
         if text_labels::input(
             ui,
@@ -1511,7 +1291,35 @@ impl Cofre {
         } else {
             ui.add(egui::Label::new(rich).wrap().sense(egui::Sense::click()))
         };
-        text_labels::activate(&r, target, value);
+        if key == "name" && matches!(e.get("kind"), "device" | "field" | "login") {
+            let mut edit = text_labels::mode(ui.ctx()) && r.clicked();
+            let mut updated = e.clone();
+            r.context_menu(|ui| {
+                if ui.button("Editar…").clicked() {
+                    edit = true;
+                    ui.close();
+                }
+                if text_labels::mode(ui.ctx()) {
+                    if e.get("kind") == "device" {
+                        ui.menu_button("Cor", |ui| Self::palette(ui, &mut updated, &self.author));
+                    }
+                    if ui.button("Remover…").clicked() {
+                        self.delete = Some(e.id);
+                        ui.close();
+                    }
+                }
+            });
+            if edit {
+                text_labels::start(ui.ctx(), target, value);
+            }
+            if updated.get("color") != e.get("color")
+                && let Err(error) = self.commit_inline_entry(e.id, "color", updated.get("color"))
+            {
+                self.error(error);
+            }
+        } else {
+            text_labels::activate(&r, target, value);
+        }
     }
     fn finish_inline(&mut self, ctx: &egui::Context, enter: bool, esc: bool) {
         let Some(mut edit) = text_labels::active(ctx) else {
@@ -1620,13 +1428,7 @@ impl Cofre {
             } else if discard {
                 self.finish_leave(ctx, leave);
             } else if save {
-                let saved = if self.create.is_some() {
-                    self.save_cadastro()
-                } else {
-                    self.save_draft();
-                    self.draft.is_none()
-                };
-                if saved {
+                if self.save_cadastro() {
                     self.finish_leave(ctx, leave);
                 } else {
                     self.leave = None;
@@ -1973,24 +1775,33 @@ impl Cofre {
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    text_labels::label(ui, "A remoção só vale depois de salvar a ficha.", "label");
+                    ui.label("Remover este registro do cofre?");
                     ui.horizontal(|ui| {
-                        cancel |= text_labels::button(ui, "Voltar", false).clicked();
-                        confirm |= text_labels::button(ui, "Remover no rascunho", false).clicked();
+                        cancel |= ui.button("Cancelar").clicked();
+                        if ui.button("Remover").clicked() {
+                            confirm = true;
+                        }
                     });
                 });
-            if confirm
-                && !cancel
-                && let Some(d) = &mut self.draft
-            {
-                let before = d.items.clone();
-                if let Some(e) = d.items.get_mut(&id) {
-                    e.set("deleted", "1", &self.author);
-                }
-                d.commit(before);
-            }
             if cancel || confirm {
                 self.delete = None;
+            }
+            if confirm
+                && !cancel
+                && let Some(mut v) = self.vault.clone()
+                && let Some(e) = v.entries.get_mut(&id).filter(|e| !e.deleted())
+            {
+                e.set("deleted", "1", &self.author);
+                match self.save_vault(v) {
+                    Ok(()) => {
+                        if self.item == Some(id) {
+                            self.item = None;
+                        }
+                        self.shown = None;
+                        self.notice = "Registro removido.".into();
+                    }
+                    Err(e) => self.error(e),
+                }
             }
             return;
         }

@@ -138,12 +138,13 @@ impl Cofre {
             if job.reply.is_closed() {
                 continue;
             }
-            let result = self.integration_operation(job.operation);
+            let result =
+                self.integration_operation(job.operation, text_labels::active(ctx).is_some());
             let _ = job.reply.send(result);
         }
     }
 
-    fn integration_operation(&mut self, op: Operation) -> api::Reply {
+    fn integration_operation(&mut self, op: Operation, editing_field: bool) -> api::Reply {
         let Some(vault) = &self.vault else {
             return api::error(StatusCode::SERVICE_UNAVAILABLE, "Cofre bloqueado.");
         };
@@ -184,7 +185,7 @@ impl Cofre {
         {
             return api::error(StatusCode::FORBIDDEN, "Chave sem permissão de escrita.");
         }
-        if self.draft.is_some()
+        if editing_field
             || self.review.is_some()
             || self.file.is_some()
             || self.create.is_some()

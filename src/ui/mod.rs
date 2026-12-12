@@ -11,7 +11,7 @@ use crate::{
 use chrono::Local;
 use eframe::egui::{self, Align, Color32, RichText, ScrollArea, TextEdit, Ui};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -74,45 +74,6 @@ struct FileAction {
     remember: bool,
     recovery_opt_in: bool,
 }
-#[derive(Clone)]
-struct Draft {
-    items: BTreeMap<Uuid, Entry>,
-    initial: BTreeMap<Uuid, Entry>,
-    undo: VecDeque<BTreeMap<Uuid, Entry>>,
-    redo: Vec<BTreeMap<Uuid, Entry>>,
-}
-impl Draft {
-    fn new(items: BTreeMap<Uuid, Entry>) -> Self {
-        Self {
-            initial: items.clone(),
-            items,
-            undo: VecDeque::new(),
-            redo: Vec::new(),
-        }
-    }
-    fn commit(&mut self, before: BTreeMap<Uuid, Entry>) {
-        if before != self.items {
-            if self.undo.len() == 40 {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(before);
-            self.redo.clear();
-        }
-    }
-    fn undo(&mut self) {
-        if let Some(x) = self.undo.pop_back() {
-            self.redo.push(std::mem::replace(&mut self.items, x));
-        }
-    }
-    fn redo(&mut self) {
-        if let Some(x) = self.redo.pop() {
-            self.undo.push_back(std::mem::replace(&mut self.items, x));
-        }
-    }
-    fn dirty(&self) -> bool {
-        self.initial != self.items
-    }
-}
 struct Review {
     plan: Option<Plan>,
     choices: Vec<Option<bool>>,
@@ -145,8 +106,6 @@ pub struct Cofre {
     admin: Option<Admin>,
     file: Option<FileAction>,
     review: Option<Review>,
-    draft: Option<Draft>,
-    focus_new_field: Option<Uuid>,
     notice: String,
     author: String,
     shown: Option<Uuid>,
@@ -188,8 +147,6 @@ impl Cofre {
             admin: None,
             file: None,
             review: None,
-            draft: None,
-            focus_new_field: None,
             notice: String::new(),
             author: "Operador local".into(),
             shown: None,
@@ -275,7 +232,6 @@ impl Cofre {
         self.client = None;
         self.category = None;
         self.item = None;
-        self.draft = None;
         self.admin = None;
         self.query.clear();
         self.shown = None;
@@ -322,143 +278,32 @@ impl Cofre {
         self.vault = Some(next);
         Ok(())
     }
-    fn edit_selected(&mut self) {
-        if let Some(id) = self.item.or(self.category).or(self.client)
-            && let Some(kind) = self
-                .vault
-                .as_ref()
-                .and_then(|v| v.entries.get(&id))
-                .map(|e| e.get("kind").to_owned())
-        {
-            self.edit_entry(&kind, id);
-        }
-    }
-    fn edit_entry(&mut self, kind: &str, id: Uuid) {
-        if self.draft.as_ref().is_some_and(Draft::dirty) {
-            self.notice = "Salve ou cancele a edição atual primeiro.".into();
-            return;
-        }
-        self.navigate(kind, id);
-        if kind == "device" {
-            self.start_edit();
-        } else {
-            self.create = self
-                .vault
-                .as_ref()
-                .and_then(|v| v.entries.get(&id))
-                .filter(|e| !e.deleted())
-                .cloned();
-        }
-    }
-    fn start_edit(&mut self) {
-        let Some(id) = self.item else {
-            return;
-        };
-        let v = self.vault.as_ref().unwrap();
-        let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()) else {
-            return;
-        };
-        let mut m = BTreeMap::from([(id, e.clone())]);
-        m.extend(
-            v.entries
-                .values()
-                .filter(|e| {
-                    e.parent() == Some(id)
-                        && !e.deleted()
-                        && matches!(e.get("kind"), "login" | "field")
-                })
-                .map(|e| (e.id, e.clone())),
-        );
-        self.draft = Some(Draft::new(m));
-    }
-    fn add_typed_detail(&mut self, kind: &str, format: &str, title: &str) {
-        let Some(parent) = self.item else {
-            return;
-        };
-        if self.draft.is_none() {
-            self.start_edit();
-        }
-        let Some(draft) = self.draft.as_mut() else {
-            return;
-        };
-        if draft.items.get(&parent).is_none_or(Entry::deleted) {
-            return;
-        }
-        let before = draft.items.clone();
-        let mut entry = Entry::new(kind, title, Some(parent), &self.author);
-        entry.set("field_format", format, &self.author);
-        let next = draft
-            .items
-            .values()
-            .filter_map(|e| e.get("field_order").parse::<u32>().ok())
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        entry.set("field_order", &next.to_string(), &self.author);
-        self.focus_new_field = Some(entry.id);
-        draft.items.insert(entry.id, entry);
-        draft.commit(before);
-    }
-    fn save_draft(&mut self) {
-        let Some(d) = &self.draft else {
-            return;
-        };
-        if d.items
-            .values()
-            .any(|e| !e.deleted() && e.get("name").trim().is_empty())
-        {
-            self.notice = "Preencha o nome dos itens.".into();
-            return;
-        }
-        let mut next = self.vault.as_ref().unwrap().clone();
-        next.entries.extend(d.items.clone());
-        match self.save_vault(next) {
-            Ok(()) => {
-                self.draft = None;
-                self.focus_new_field = None;
-                self.shown = None;
-                self.notice = "Alterações salvas.".into();
-            }
-            Err(e) => self.error(e),
-        }
-    }
     fn has_unsaved_edit(&self) -> bool {
-        self.draft.as_ref().is_some_and(Draft::dirty)
-            || self.create.as_ref().is_some_and(|e| {
-                self.vault
-                    .as_ref()
-                    .and_then(|v| v.entries.get(&e.id))
-                    .map_or(
-                        e.get("name")
-                            != match e.get("kind") {
-                                "field" => field_default_name(e.get("field_format")),
-                                "login" => "Novo login",
-                                _ => "Novo item",
-                            }
-                            || !e.get("value").is_empty()
-                            || !e.get("username").is_empty()
-                            || !e.get("password").is_empty()
-                            || !e.get("color").is_empty()
-                            || !e.get("notes").is_empty()
-                            || !e.get("type").is_empty(),
-                        |old| {
-                            old.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
-                                || e.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
-                        },
-                    )
-            })
+        self.create.as_ref().is_some_and(|e| {
+            self.vault
+                .as_ref()
+                .and_then(|v| v.entries.get(&e.id))
+                .map_or(
+                    e.get("name")
+                        != match e.get("kind") {
+                            "field" => field_default_name(e.get("field_format")),
+                            "login" => "Novo login",
+                            _ => "Novo item",
+                        }
+                        || !e.get("value").is_empty()
+                        || !e.get("username").is_empty()
+                        || !e.get("password").is_empty()
+                        || !e.get("color").is_empty()
+                        || !e.get("notes").is_empty()
+                        || !e.get("type").is_empty(),
+                    |old| {
+                        old.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
+                            || e.fields.iter().any(|(k, _)| old.get(k) != e.get(k))
+                    },
+                )
+        })
     }
     fn discard_edit(&mut self) {
-        self.focus_new_field = None;
-        if self.draft.take().is_some()
-            && self.item.is_some_and(|id| {
-                self.vault
-                    .as_ref()
-                    .is_none_or(|v| !v.entries.contains_key(&id))
-            })
-        {
-            self.item = None;
-        }
         self.create = None;
         self.delete = None;
     }
@@ -531,7 +376,6 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
-        self.focus_new_field = None;
         self.recovery_code = None;
         self.stop_integration();
         self.api_key = None;
@@ -540,7 +384,6 @@ impl Cofre {
         self.clear_clip();
         self.vault = None;
         self.store = None;
-        self.draft = None;
         self.review = None;
         self.query.clear();
         self.shown = None;
@@ -552,11 +395,6 @@ impl Cofre {
         self.notice.clear();
     }
     fn navigate(&mut self, kind: &str, id: Uuid) {
-        if self.draft.as_ref().is_some_and(Draft::dirty) {
-            self.notice = "Salve ou cancele a edição antes de trocar de ficha.".into();
-            return;
-        }
-        self.draft = None;
         self.shown = None;
         match kind {
             "client" => {
@@ -613,9 +451,6 @@ impl Cofre {
         ids
     }
     fn jump_to(&mut self, id: Uuid) {
-        if self.draft.as_ref().is_some_and(Draft::dirty) {
-            return;
-        }
         let v = self.vault.as_ref().unwrap();
         let Some(e) = v.entries.get(&id) else {
             return;
@@ -637,7 +472,6 @@ impl Cofre {
         self.item = d;
         self.shown = None;
         self.admin = None;
-        self.draft = None;
     }
     fn set_order(&mut self, order: Order) {
         if self.order != order {

@@ -11,7 +11,7 @@
 - `src/model.rs`: objetos, UUID, valores e metadados por campo, demonstrador.
 - `src/storage.rs`: abertura autenticada, versão interna, transação, cópia criptografada e recusa de revisão obsoleta. Não exporta texto em claro.
 - `src/merge.rs`: cálculo de mudanças e conflitos sem UI. Ancestralidade por UUID, não só timestamp. Mesclagem preserva remoções lógicas para não ressuscitá-las ao receber uma cópia velha.
-- `src/ui/`: interface, rascunho/desfazer, navegação, busca, backup e comparação. Nada de regras SQL nos widgets.
+- `src/ui/`: interface, edição campo a campo, navegação, busca, backup e comparação. Nada de regras SQL nos widgets.
 
 O MVP mantém uma fotografia serializada **dentro** do banco criptografado, lê e busca em memória após abrir. É simples de evoluir e adequado para validar a interface e inventários modestos, mas não é uma afirmação de desempenho em escala. Para volume alto: medir com dados sintéticos, separar registros em tabelas com índices e migrar via transação, mantendo o adaptador de armazenamento/revisões. O histórico causal cresce com as edições; projetar compactação só com conhecimento das cópias que ainda existem.
 
