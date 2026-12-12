@@ -267,11 +267,18 @@ impl Cofre {
         if failed {
             self.notice = "Não foi possível salvar as larguras das colunas.".into();
         }
+        let item_heading = self
+            .category
+            .and_then(|id| self.vault.as_ref()?.entries.get(&id))
+            .map(|e| e.get("items_label").trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Itens")
+            .to_owned();
         let mut left = area.left();
         for (i, (kind, title, parent)) in [
             ("client", "Clientes", None),
             ("category", "Categorias", self.client),
-            ("device", "Equipamentos", self.category),
+            ("device", item_heading.as_str(), self.category),
         ]
         .into_iter()
         .enumerate()
@@ -296,11 +303,23 @@ impl Cofre {
                     let label = match kind {
                         "client" => "Adicionar cliente…",
                         "category" => "Adicionar categoria…",
-                        _ => "Adicionar equipamento…",
+                        _ => "Adicionar item…",
                     };
                     if ui.button(label).clicked() {
                         ui.close();
                         self.new_item(kind, parent);
+                    }
+                    if kind == "device" {
+                        if ui.button("Adicionar equipamento…").clicked() {
+                            ui.close();
+                            self.new_record(parent, true);
+                        }
+                        if let Some(id) = parent
+                            && ui.button("Personalizar título da coluna…").clicked()
+                        {
+                            ui.close();
+                            self.edit_entry("category", id);
+                        }
                     }
                 });
             }
@@ -354,6 +373,25 @@ impl Cofre {
                 .or_else(|| self.vault.as_ref().and_then(|v| v.entries.get(&id)))
                 .is_some_and(|e| !e.deleted())
         });
+        if !can_add_detail
+            && self.draft.is_none()
+            && let Some((kind, id)) = self
+                .category
+                .map(|id| ("category", id))
+                .or_else(|| self.client.map(|id| ("client", id)))
+        {
+            pane.interact(
+                rect,
+                pane.scope_id().with("editar-cadastro-fundo"),
+                egui::Sense::click(),
+            )
+            .context_menu(|ui| {
+                if ui.button("Renomear / editar…").clicked() {
+                    ui.close();
+                    self.edit_entry(kind, id);
+                }
+            });
+        }
         if can_add_detail {
             let response = pane.interact(
                 rect,
@@ -361,7 +399,7 @@ impl Cofre {
                 egui::Sense::click(),
             );
             response.context_menu(|ui| {
-                if self.draft.is_none() && ui.button("Editar equipamento…").clicked() {
+                if self.draft.is_none() && ui.button("Editar item…").clicked() {
                     ui.close();
                     self.start_edit();
                 }
@@ -487,14 +525,32 @@ impl Cofre {
         if self.draft.is_some() {
             return;
         }
-        let e = Entry::new(kind, "Novo item", parent, &self.author);
-        let id = e.id;
         if kind == "device" {
-            self.item = Some(id);
-            self.draft = Some(Draft::new(BTreeMap::from([(id, e)])));
+            self.new_record(parent, false);
+        } else {
+            self.create = Some(Entry::new(kind, "Novo item", parent, &self.author));
+        }
+    }
+    fn new_record(&mut self, parent: Option<Uuid>, equipment: bool) {
+        if self.draft.is_some() || parent.is_none() {
             return;
         }
-        self.create = Some(e);
+        let mut e = Entry::new(
+            "device",
+            if equipment {
+                "Novo equipamento"
+            } else {
+                "Novo item"
+            },
+            parent,
+            &self.author,
+        );
+        if !equipment {
+            e.set("presentation", "document", &self.author);
+        }
+        let id = e.id;
+        self.item = Some(id);
+        self.draft = Some(Draft::new(BTreeMap::from([(id, e)])));
     }
     pub(super) fn icon_button(ui: &mut Ui, icon: &str, tip: &str, enabled: bool) -> egui::Response {
         let response = ui
@@ -578,7 +634,7 @@ impl Cofre {
         let v = self.vault.as_ref().unwrap();
         if let Some(id) = self.item {
             let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()).cloned() else {
-                ui.weak("Selecione um equipamento.");
+                ui.weak("Selecione um item.");
                 return;
             };
             let children: Vec<_> = v
@@ -607,7 +663,15 @@ impl Cofre {
                 ("ip", "IP", Color32::from_rgb(77, 197, 174)),
                 ("url", "Painel", Color32::from_rgb(110, 167, 247)),
                 ("model", "Modelo", Color32::from_rgb(183, 149, 235)),
-                ("notes", "Procedimentos", Color32::from_rgb(220, 159, 126)),
+                (
+                    "notes",
+                    if e.get("presentation") == "document" {
+                        "Texto"
+                    } else {
+                        "Procedimentos"
+                    },
+                    Color32::from_rgb(220, 159, 126),
+                ),
             ] {
                 Self::detail_line_color(ui, label, e.get(key), &self.query, tone);
             }
@@ -678,13 +742,7 @@ impl Cofre {
         {
             ui.heading(v.entries[&id].get("name"));
             Self::detail_line(ui, "Notas", v.entries[&id].get("notes"), &self.query);
-            if ui.small_button("Editar categoria").clicked() {
-                self.create = self
-                    .vault
-                    .as_ref()
-                    .and_then(|v| v.entries.get(&id))
-                    .cloned();
-            }
+
             ui.weak("Selecione uma ficha ou use + para adicionar.");
         } else if let Some(id) = self.client {
             ui.heading(v.entries[&id].get("name"));
@@ -703,13 +761,6 @@ impl Cofre {
                 {
                     self.navigate("category", c);
                 }
-            }
-            if ui.small_button("Editar cliente").clicked() {
-                self.create = self
-                    .vault
-                    .as_ref()
-                    .and_then(|v| v.entries.get(&id))
-                    .cloned();
             }
         } else {
             ui.heading("Inventário");
@@ -865,18 +916,39 @@ impl Cofre {
             .max_height((ui.clip_rect().bottom() - ui.cursor().top()).max(40.))
             .show(ui, |ui| {
                 let e = d.items.get_mut(&id).unwrap();
-                ui.strong("Dados do equipamento");
-                for (k, label) in [
-                    ("name", "Nome"),
-                    ("ip", "IP"),
-                    ("url", "Painel"),
-                    ("model", "Modelo"),
-                    ("notes", "Procedimentos"),
-                ] {
-                    Self::efield(ui, e, k, label, &self.author, false);
+                ui.strong("Dados do item");
+                let mut equipment = e.get("presentation") != "document";
+                egui::ComboBox::from_id_salt("formato-item")
+                    .selected_text(if equipment {
+                        "Equipamento"
+                    } else {
+                        "Nota ou documento"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut equipment, true, "Equipamento");
+                        ui.selectable_value(&mut equipment, false, "Nota ou documento");
+                    });
+                e.set(
+                    "presentation",
+                    if equipment { "" } else { "document" },
+                    &self.author,
+                );
+                Self::efield(ui, e, "name", "Nome", &self.author, false);
+                if equipment {
+                    for (k, label) in [("ip", "IP"), ("url", "Painel"), ("model", "Modelo")] {
+                        Self::efield(ui, e, k, label, &self.author, false);
+                    }
                 }
+                Self::efield(
+                    ui,
+                    e,
+                    "notes",
+                    if equipment { "Procedimentos" } else { "Texto" },
+                    &self.author,
+                    false,
+                );
                 Self::palette(ui, e, &self.author);
-                if ui.small_button("Remover equipamento").clicked() {
+                if ui.small_button("Remover item").clicked() {
                     self.delete = Some(id);
                 }
                 for (kind, title, plus, hint) in [
@@ -1528,6 +1600,16 @@ impl Cofre {
                 }
                 if matches!(e.get("kind"), "client" | "category" | "type") {
                     Self::efield(ui, &mut e, "notes", "Notas", &self.author, false);
+                }
+                if e.get("kind") == "category" {
+                    Self::efield(
+                        ui,
+                        &mut e,
+                        "items_label",
+                        "Título da coluna (vazio = Itens)",
+                        &self.author,
+                        false,
+                    );
                 }
                 Self::palette(ui, &mut e, &self.author);
                 if e.get("kind") == "client" {
