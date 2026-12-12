@@ -240,16 +240,17 @@ async fn handle(State(state): State<ApiState>, req: Request) -> Response {
 
 pub fn visible(v: &Vault, id: Uuid) -> bool {
     let mut current = Some(id);
-    for _ in 0..5 {
-        let Some(id) = current else {
-            return true;
-        };
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            return false;
+        }
         let Some(e) = v.entries.get(&id).filter(|e| !e.deleted()) else {
             return false;
         };
         current = e.parent();
     }
-    current.is_none()
+    true
 }
 pub fn record(e: &Entry) -> impl Serialize + '_ {
     #[derive(Serialize)]
@@ -298,22 +299,31 @@ pub fn edit(v: &mut Vault, id: Option<Uuid>, fields: Fields) -> anyhow::Result<U
         old.is_none_or(|e| kind == e.get("kind")),
         "O tipo estrutural não pode mudar."
     );
-    let expected = match kind {
-        "type" | "client" => None,
-        "category" => Some("client"),
-        "device" => Some("category"),
-        "login" | "field" => Some("device"),
-        _ => anyhow::bail!("Tipo estrutural inválido."),
-    };
+    ensure!(
+        matches!(
+            kind,
+            "type" | "client" | "category" | "device" | "login" | "field"
+        ),
+        "Tipo estrutural inválido."
+    );
     let verify = |raw: &str, expected: &str| {
         Uuid::parse_str(raw)
             .ok()
             .is_some_and(|id| visible(v, id) && v.entries[&id].get("kind") == expected)
     };
-    ensure!(
-        expected.map_or(parent.is_empty(), |k| verify(parent, k)),
-        "Registro pai inválido."
-    );
+    if !parent.is_empty() {
+        ensure!(kind != "type", "Tipo de cliente não pode ser aninhado.");
+        let pid = Uuid::parse_str(parent).map_err(|_| anyhow::anyhow!("Registro pai inválido."))?;
+        ensure!(
+            visible(v, pid) && v.entries[&pid].get("kind") != "type",
+            "Registro pai inválido."
+        );
+        let mut cursor = Some(pid);
+        while let Some(p) = cursor {
+            ensure!(Some(p) != id, "Uma pasta não pode conter a si mesma.");
+            cursor = v.entries[&p].parent();
+        }
+    }
     let group = value("type");
     ensure!(
         group.is_empty() || (kind == "client" && verify(group, "type")),

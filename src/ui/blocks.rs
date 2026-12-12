@@ -300,3 +300,309 @@ mod tests {
         );
     }
 }
+
+/// History is tied to a single unlocked vault and refuses to overwrite intervening edits.
+pub(super) struct MoveHistory {
+    before: BTreeMap<Uuid, Option<Entry>>,
+    after: Uuid,
+}
+
+pub(super) fn tree_parent_ok(v: &Vault, source: Uuid, parent: Option<Uuid>) -> bool {
+    v.entries
+        .get(&source)
+        .is_some_and(|e| !e.deleted() && e.get("kind") != "type")
+        && tree_parent_path_ok(v, Some(source), parent)
+}
+
+pub(super) fn tree_parent_path_ok(
+    v: &Vault,
+    source: Option<Uuid>,
+    mut parent: Option<Uuid>,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = parent {
+        if source == Some(id) || !seen.insert(id) {
+            return false;
+        }
+        let Some(e) = v
+            .entries
+            .get(&id)
+            .filter(|e| !e.deleted() && e.get("kind") != "type")
+        else {
+            return false;
+        };
+        parent = e.parent();
+    }
+    true
+}
+
+pub(super) fn tree_children(v: &Vault, parent: Option<Uuid>) -> Vec<Block> {
+    let mut rows: Vec<_> = v
+        .entries
+        .values()
+        .filter(|e| e.parent() == parent && !e.deleted() && e.get("kind") != "type")
+        .map(|e| {
+            (
+                e.get("@ord:tree")
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| e.get("field_order").parse().ok())
+                    .unwrap_or(i64::MAX),
+                e.get("name").to_lowercase(),
+                Block::Entry(e.id),
+            )
+        })
+        .collect();
+    if let Some(parent) = parent
+        && let Some(e) = v.entries.get(&parent)
+    {
+        for (idx, &(key, title, _)) in LEGACY.iter().enumerate() {
+            if !e.get(key).is_empty() {
+                let order = e
+                    .get(&format!("@ord:field:{key}"))
+                    .parse::<i64>()
+                    .unwrap_or(idx as i64 - 10);
+                rows.push((order, title.to_lowercase(), Block::Builtin(parent, key)));
+            }
+        }
+    }
+    rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    rows.into_iter().map(|(_, _, b)| b).collect()
+}
+
+fn tree_move(
+    v: &Vault,
+    b: Block,
+    parent: Option<Uuid>,
+    beside: Option<(Block, bool)>,
+    author: &str,
+) -> Option<(Vault, Block)> {
+    if beside.is_some_and(|(target, _)| target == b || !tree_children(v, parent).contains(&target))
+    {
+        return None;
+    }
+    let mut next = v.clone();
+    let src = match b {
+        Block::Entry(id) => {
+            if !tree_parent_ok(v, id, parent) {
+                return None;
+            }
+            next.entries.get_mut(&id)?.set(
+                "parent",
+                &parent.map(|x| x.to_string()).unwrap_or_default(),
+                author,
+            );
+            Block::Entry(id)
+        }
+        Block::Builtin(id, key) => {
+            let e = v
+                .entries
+                .get(&id)
+                .filter(|e| !e.deleted() && !e.get(key).is_empty())?;
+            if parent == Some(id) {
+                b
+            } else {
+                if !tree_parent_path_ok(v, None, parent) {
+                    return None;
+                }
+                let &(_, title, format) = LEGACY.iter().find(|x| x.0 == key)?;
+                let title = if key == "notes" && e.get("presentation") == "document" {
+                    "Texto"
+                } else {
+                    title
+                };
+                let mut field = Entry::new("field", title, parent, author);
+                field.set("field_format", format, author);
+                field.set("value", e.get(key), author);
+                next.entries.get_mut(&id)?.set(key, "", author);
+                Block::Entry(next.insert(field))
+            }
+        }
+    };
+    for (i, row) in place(tree_children(v, parent), src, beside)
+        .into_iter()
+        .enumerate()
+    {
+        match row {
+            Block::Entry(id) => {
+                let e = next.entries.get_mut(&id)?;
+                e.set("@ord:tree", &i.to_string(), author);
+                if matches!(e.get("kind"), "field" | "login") {
+                    e.set("field_order", &i.to_string(), author);
+                }
+            }
+            Block::Builtin(id, key) => {
+                next.entries
+                    .get_mut(&id)?
+                    .set(&format!("@ord:field:{key}"), &i.to_string(), author)
+            }
+        }
+    }
+    (next.entries != v.entries).then_some((next, src))
+}
+
+impl Cofre {
+    pub(super) fn apply_tree_drop(
+        &mut self,
+        b: Block,
+        target: Option<Block>,
+        beside: Option<(Block, bool)>,
+    ) {
+        let Some(v) = self.vault.as_ref() else {
+            return;
+        };
+        let moving = match target {
+            Some(t @ Block::Builtin(owner, _)) => {
+                if t == b || matches!(b,Block::Entry(id) if !tree_parent_ok(v,id,Some(owner))) {
+                    return;
+                }
+                // A built-in row becomes a standalone field only when it needs its own children.
+                let Block::Builtin(_, key) = t else {
+                    return;
+                };
+                let e = &v.entries[&owner];
+                let Some(&(_, title, format)) = LEGACY.iter().find(|x| x.0 == key) else {
+                    return;
+                };
+                let title = if key == "notes" && e.get("presentation") == "document" {
+                    "Texto"
+                } else {
+                    title
+                };
+                let mut field = Entry::new("field", title, Some(owner), &self.author);
+                field.set("field_format", format, &self.author);
+                field.set("value", e.get(key), &self.author);
+                if let Some(i) = tree_children(v, Some(owner)).iter().position(|b| *b == t) {
+                    field.set("@ord:tree", &i.to_string(), &self.author);
+                    field.set("field_order", &i.to_string(), &self.author);
+                }
+                let mut temp = v.clone();
+                temp.entries
+                    .get_mut(&owner)
+                    .unwrap()
+                    .set(key, "", &self.author);
+                let id = temp.insert(field);
+                tree_move(&temp, b, Some(id), None, &self.author)
+                    .map(|(next, selected)| (next, selected, Some(id)))
+            }
+            other => {
+                let parent = other.and_then(|b| match b {
+                    Block::Entry(id) => Some(id),
+                    _ => None,
+                });
+                tree_move(v, b, parent, beside, &self.author)
+                    .map(|(next, selected)| (next, selected, parent))
+            }
+        };
+        let Some((next, selected, parent)) = moving else {
+            return;
+        };
+        let history = v
+            .entries
+            .iter()
+            .filter(|(id, e)| next.entries.get(id) != Some(e))
+            .map(|(id, e)| (*id, Some(e.clone())))
+            .chain(
+                next.entries
+                    .keys()
+                    .filter(|id| !v.entries.contains_key(id))
+                    .map(|id| (*id, None)),
+            )
+            .collect();
+        match self.save_vault(next) {
+            Ok(()) => {
+                self.tree_history.push(MoveHistory {
+                    before: history,
+                    after: self.vault.as_ref().unwrap().revision,
+                });
+                if self.tree_history.len() > 15 {
+                    self.tree_history.remove(0);
+                }
+                if let Some(parent) = parent {
+                    self.tree_open.insert(parent);
+                }
+                self.tree_selected = Some(selected);
+                self.notice = "Bloco movido.".into();
+            }
+            Err(e) => self.error(e),
+        }
+    }
+    pub(super) fn can_undo_tree(&self) -> bool {
+        self.tree_history
+            .last()
+            .zip(self.vault.as_ref())
+            .is_some_and(|(h, v)| h.after == v.revision)
+    }
+    pub(super) fn undo_tree(&mut self) {
+        if !self.can_undo_tree() {
+            return;
+        }
+        let h = self.tree_history.pop().unwrap();
+        let mut next = self.vault.as_ref().unwrap().clone();
+        // Record restored values as new edits, so encrypted export/merge won't resurrect a move.
+        for (id, old) in &h.before {
+            let Some(e) = next.entries.get_mut(id) else {
+                continue;
+            };
+            if let Some(old) = old {
+                let keys: Vec<_> = e.fields.keys().chain(old.fields.keys()).cloned().collect();
+                for k in keys {
+                    e.set(&k, old.get(&k), &self.author);
+                }
+            } else {
+                e.set("deleted", "1", &self.author);
+            }
+        }
+        match self.save_vault(next) {
+            Ok(()) => {
+                let v = self.vault.as_ref().unwrap();
+                if let Some(prev) = self.tree_history.last_mut() {
+                    prev.after = v.revision;
+                }
+                if self.tree_selected.is_some_and(|b| self.block(b).is_none()) {
+                    self.tree_selected = None;
+                }
+                self.notice = "Movimento desfeito.".into();
+            }
+            Err(e) => {
+                self.tree_history.push(h);
+                self.error(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    #[test]
+    fn any_item_can_contain_subfolders_and_cycles_are_rejected() {
+        let mut v = Vault::default();
+        let a = v.insert(Entry::new("client", "A", None, "test"));
+        let b = v.insert(Entry::new("device", "B", None, "test"));
+        let c = v.insert(Entry::new("login", "C", None, "test"));
+        let (v, _) = tree_move(&v, Block::Entry(b), Some(a), None, "test").unwrap();
+        let (v, _) = tree_move(&v, Block::Entry(c), Some(b), None, "test").unwrap();
+        assert!(tree_move(&v, Block::Entry(a), Some(c), None, "test").is_none());
+        let (v, _) = tree_move(&v, Block::Entry(c), None, None, "test").unwrap();
+        assert_eq!(v.entries[&c].parent(), None);
+        assert_eq!(v.entries[&b].parent(), Some(a));
+    }
+    #[test]
+    fn imported_field_can_move_into_a_login() {
+        let mut v = Vault::default();
+        let a = v.insert(Entry::new("device", "A", None, "test"));
+        let b = v.insert(Entry::new("login", "B", Some(a), "test"));
+        v.entries
+            .get_mut(&a)
+            .unwrap()
+            .set("ip", "192.0.2.1", "test");
+        let (v, n) = tree_move(&v, Block::Builtin(a, "ip"), Some(b), None, "test").unwrap();
+        let Block::Entry(n) = n else {
+            panic!("expected attached field");
+        };
+        assert_eq!(v.entries[&a].get("ip"), "");
+        assert_eq!(v.entries[&n].parent(), Some(b));
+        assert_eq!(v.entries[&n].get("value"), "192.0.2.1");
+    }
+}

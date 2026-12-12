@@ -3,6 +3,7 @@ mod columns;
 mod integration;
 mod text_labels;
 mod theme;
+mod tree_view;
 mod view;
 use crate::{
     merge::{self, Plan},
@@ -115,6 +116,11 @@ pub struct Cofre {
     copied: Option<(Zeroizing<String>, Instant)>,
     idle: Instant,
     order: Order,
+    tree_view: bool,
+    dragging: bool,
+    tree_selected: Option<blocks::Block>,
+    tree_open: std::collections::BTreeSet<Uuid>,
+    tree_history: Vec<blocks::MoveHistory>,
     create: Option<Entry>,
     leave: Option<Leave>,
     recovery_code: Option<Zeroizing<String>>,
@@ -156,6 +162,11 @@ impl Cofre {
             copied: None,
             idle: Instant::now(),
             order: Order::load(),
+            tree_view: crate::sgc::staging().is_some_and(|d| d.join("preferir-pastas").is_file()),
+            dragging: false,
+            tree_selected: None,
+            tree_open: Default::default(),
+            tree_history: Vec::new(),
             create: None,
             leave: None,
             recovery_code: None,
@@ -211,6 +222,10 @@ impl Cofre {
             .map(|e| e.id);
     }
     fn set_vault(&mut self, v: Vault, store: Option<Store>, demo: bool) {
+        self.tree_open.clear();
+        self.tree_selected = None;
+        self.tree_history.clear();
+        self.dragging = false;
         self.stop_integration();
         self.clear_clip();
         let key = store.as_ref().map(Store::integration).transpose();
@@ -323,7 +338,12 @@ impl Cofre {
         v.insert(e.clone());
         match self.save_vault(v) {
             Ok(()) => {
-                if self.admin.is_none() && !matches!(kind.as_str(), "field" | "login") {
+                if self.tree_view && self.admin.is_none() {
+                    if let Some(parent) = e.parent() {
+                        self.tree_open.insert(parent);
+                    }
+                    self.tree_selected = Some(blocks::Block::Entry(id));
+                } else if self.admin.is_none() && !matches!(kind.as_str(), "field" | "login") {
                     self.navigate(&kind, id);
                 }
                 self.notice = "Alterações salvas.".into();
@@ -377,6 +397,10 @@ impl Cofre {
         }
     }
     fn lock(&mut self) {
+        self.tree_open.clear();
+        self.tree_selected = None;
+        self.tree_history.clear();
+        self.dragging = false;
         self.recovery_code = None;
         self.stop_integration();
         self.api_key = None;
@@ -426,23 +450,18 @@ impl Cofre {
             }) {
                 continue;
             }
-            let mut node = e;
-            if matches!(node.get("kind"), "login" | "field") {
-                let Some(parent) = node.parent().and_then(|id| v.entries.get(&id)) else {
+            if !crate::api::visible(v, e.id) {
+                continue;
+            }
+            let node = if !self.tree_view && matches!(e.get("kind"), "login" | "field") {
+                let Some(parent) = e.parent().and_then(|id| v.entries.get(&id)) else {
                     continue;
                 };
-                node = parent;
-            }
-            let mut chain = Some(node);
-            let mut live = true;
-            for _ in 0..4 {
-                if let Some(p) = chain {
-                    live &= !p.deleted();
-                    chain = p.parent().and_then(|id| v.entries.get(&id));
-                }
-            }
-            if live
-                && matches!(node.get("kind"), "client" | "category" | "device")
+                parent
+            } else {
+                e
+            };
+            if (self.tree_view || matches!(node.get("kind"), "client" | "category" | "device"))
                 && !ids.contains(&node.id)
             {
                 ids.push(node.id);
@@ -456,6 +475,23 @@ impl Cofre {
         let Some(e) = v.entries.get(&id) else {
             return;
         };
+        if self.tree_view {
+            self.tree_selected = Some(blocks::Block::Entry(id));
+            self.shown = None;
+            let mut node = e;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(parent) = node.parent() {
+                if !seen.insert(parent) {
+                    break;
+                }
+                self.tree_open.insert(parent);
+                let Some(p) = v.entries.get(&parent) else {
+                    break;
+                };
+                node = p;
+            }
+            return;
+        }
         let kind = e.get("kind");
         let (c, g, d) = match kind {
             "client" => (Some(id), None, None),

@@ -88,6 +88,8 @@ impl Cofre {
                 ui.separator();
                 if self.admin.is_some() {
                     self.administration(ui);
+                } else if self.tree_view {
+                    self.tree_panel(ui);
                 } else {
                     self.workspace(ui);
                 }
@@ -174,15 +176,28 @@ impl Cofre {
             }
             let inline_mode = text_labels::mode(ui.ctx());
             if ui.add_enabled(text_labels::active(ui.ctx()).is_none(),
-                egui::Button::new("✎").selected(inline_mode))
-                .on_hover_text("Liga/desliga edição e organização").clicked()
+                egui::Button::new("✎ Editar").selected(inline_mode))
+                .on_hover_text("Editar texto campo por campo").clicked()
             {
                 text_labels::set_mode(ui.ctx(),!inline_mode);
+            }
+            if self.admin.is_none() {
+                if ui.add_enabled(text_labels::active(ui.ctx()).is_none(),egui::Button::new("Arrastar").selected(self.dragging))
+                    .on_hover_text("Ativar movimento e encaixe dos blocos").clicked() {
+                    self.dragging = !self.dragging;
+                    if self.dragging {self.set_tree_view(true);}
+                }
+                if ui.add_enabled(text_labels::active(ui.ctx()).is_none(),egui::Button::new(if self.tree_view {"Colunas"} else {"Pastas"})).clicked() {
+                    if self.tree_view {self.dragging=false;}
+                    self.set_tree_view(!self.tree_view);
+                }
+                let undo = ui.add_enabled(self.can_undo_tree() && text_labels::active(ui.ctx()).is_none(),egui::Button::new("↶ Desfazer")).clicked();
+                if undo || (self.tree_view && text_labels::active(ui.ctx()).is_none() && ui.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::Z))) {self.undo_tree();}
             }
             if self.admin.is_none()
                 && ui.input(|i| i.key_pressed(egui::Key::F2))
                 && text_labels::active(ui.ctx()).is_none()
-                && let Some(id) = self.item.or(self.category).or(self.client)
+                && let Some(id) = if self.tree_view { self.tree_selected.and_then(|b| match b { Block::Entry(id)=>Some(id),_=>None }) } else { self.item.or(self.category).or(self.client) }
                 && let Some(e) = self.vault.as_ref().and_then(|v| v.entries.get(&id))
             {
                 text_labels::start(ui.ctx(), text_labels::Target::Entry(id, "name", "ficha"), e.get("name"));
@@ -297,7 +312,7 @@ impl Cofre {
             .to_owned();
         let clients_heading = self.columns.heading(0).to_owned();
         let categories_heading = self.columns.heading(1).to_owned();
-        let organizing = self.can_organize(ui.ctx());
+        let organizing = text_labels::mode(ui.ctx()) && text_labels::active(ui.ctx()).is_none();
         let mut left = area.left();
         for (i, (kind, title, parent)) in [
             ("client", clients_heading.as_str(), None),
@@ -591,7 +606,7 @@ impl Cofre {
         }
     }
     fn can_organize(&self, ctx: &egui::Context) -> bool {
-        text_labels::mode(ctx) && text_labels::active(ctx).is_none() && self.create.is_none()
+        self.dragging && text_labels::active(ctx).is_none() && self.create.is_none()
     }
     fn block_target(r: &egui::Response, dest: &DragBlock) -> Option<(DragBlock, DropAt)> {
         let pos = r.ctx.pointer_interact_pos()?;
@@ -730,7 +745,7 @@ impl Cofre {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip));
         response
     }
-    fn field_choices(ui: &mut Ui) -> Option<(&'static str, &'static str)> {
+    pub(super) fn field_choices(ui: &mut Ui) -> Option<(&'static str, &'static str)> {
         for &(kind, label, title) in FIELD_TYPES {
             if ui.button(label).clicked() {
                 return Some((kind, title));
@@ -798,7 +813,7 @@ impl Cofre {
         }
         r
     }
-    fn readonly_password(&mut self, ui: &mut Ui, e: &Entry) {
+    pub(super) fn readonly_password(&mut self, ui: &mut Ui, e: &Entry) {
         ui.horizontal_wrapped(|ui| {
             let shown = self.shown == Some(e.id);
             let enabled = !e.get("password").is_empty();
@@ -1333,7 +1348,7 @@ impl Cofre {
             }
         }
     }
-    fn inline_entry(
+    pub(super) fn inline_entry(
         &mut self,
         ui: &mut Ui,
         e: &Entry,
