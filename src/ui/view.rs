@@ -3,6 +3,7 @@ use crate::model::Field;
 
 impl eframe::App for Cofre {
     fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
+        self.window_size.observe(root.ctx());
         egui::Frame::new()
             .fill(Color32::from_rgb(21, 24, 31))
             .inner_margin(12)

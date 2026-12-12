@@ -100,6 +100,7 @@ enum Admin {
     Security,
 }
 pub struct Cofre {
+    window_size: crate::window_size::WindowSize,
     columns: columns::Columns,
     vault: Option<Vault>,
     store: Option<Store>,
@@ -133,9 +134,15 @@ pub struct Cofre {
     dismiss_at: Option<Instant>,
 }
 impl Cofre {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo: bool, path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        demo: bool,
+        path: Option<PathBuf>,
+        window_size: crate::window_size::WindowSize,
+    ) -> Self {
         theme::set(&cc.egui_ctx);
         let mut s = Self {
+            window_size,
             columns: columns::Columns::load(),
             vault: None,
             store: None,
