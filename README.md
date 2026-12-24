@@ -1,6 +1,18 @@
-# cofre-docs — primeira versão Linux
+![Cofre Docs — Documentação técnica, sob seu controle.](docs/portfolio/banner.svg)
 
-Cofre de documentação em Rust para Linux. O aplicativo não faz conexões de saída; a integração HTTP opcional é local, desativada por padrão e indisponível com o cofre bloqueado. Protótipo sem auditoria externa nem permissões multiusuário.
+# Cofre Docs
+
+Um cofre pessoal de documentação técnica para Linux: organize fichas, equipamentos, acessos e procedimentos em uma base local criptografada. O modo de demonstração permite explorar a interface sem criar nem abrir um cofre real.
+
+**Organização em colunas e pastas · exportação criptografada · sincronização manual de cópias · integração HTTP local opcional**
+
+## Demonstração
+
+<p align="center"><img src="docs/portfolio/cofre-demo.png" alt="Demonstração de Cofre Docs, sem dados reais" width="1000"></p>
+
+**Captura real da aplicação**, executada com `--demo`. Empresa, endereços e acessos são fictícios; nenhuma base de dados real foi aberta.
+
+**Status:** protótipo sem auditoria externa; não tem permissões multiusuário. O aplicativo não realiza conexões de saída; a integração HTTP opcional é local, desativada por padrão e indisponível com o cofre bloqueado.
 
 ## Abrir
 
